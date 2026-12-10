@@ -156,7 +156,9 @@ def parse_study_package_manifest(data: object) -> StudyPackageManifest:
     return StudyPackageManifest.model_validate(data)
 
 
-def load_installed_manifest(package_root: Path) -> StudyPackageManifest:
+def load_installed_manifest(
+    package_root: Path, *, data_enabled: bool = True
+) -> StudyPackageManifest:
     root = Path(package_root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("package root is not a real directory")
@@ -169,14 +171,7 @@ def load_installed_manifest(package_root: Path) -> StudyPackageManifest:
     except json.JSONDecodeError as error:
         raise ValueError(f"Invalid study-package.json: {path}") from error
     manifest = parse_study_package_manifest(data)
-    for field, (relative, kind) in manifest.declared_paths().items():
-        declared_path = resolve_package_path(root, relative, field)
-        if not declared_path.exists() or declared_path.is_symlink():
-            raise ValueError(f"{field} is missing from study package")
-        if kind == "file" and not declared_path.is_file():
-            raise ValueError(f"{field} must be a file")
-        if kind == "directory" and not declared_path.is_dir():
-            raise ValueError(f"{field} must be a directory")
+    resolve_declared_paths(root, manifest, data_enabled=data_enabled)
     return manifest
 
 
@@ -197,3 +192,24 @@ def resolve_package_path(
             raise ValueError(f"{field} may not traverse a symlink")
 
     return current
+
+
+def resolve_declared_paths(
+    package_root: Path,
+    manifest: StudyPackageManifest,
+    *,
+    data_enabled: bool = True,
+) -> dict[str, Path]:
+    resolved: dict[str, Path] = {}
+    for field, (relative, kind) in manifest.declared_paths().items():
+        path = resolve_package_path(package_root, relative, field)
+        if not data_enabled and field.startswith("database."):
+            continue
+        if not path.exists() or path.is_symlink():
+            raise ValueError(f"{field} is missing from study package")
+        if kind == "file" and not path.is_file():
+            raise ValueError(f"{field} must be a file")
+        if kind == "directory" and not path.is_dir():
+            raise ValueError(f"{field} must be a directory")
+        resolved[field] = path
+    return resolved

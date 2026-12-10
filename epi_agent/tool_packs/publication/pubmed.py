@@ -4,10 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from xml.etree import ElementTree
 
 import httpx
+from defusedxml import ElementTree as SafeElementTree
+from defusedxml.common import DefusedXmlException
+
+from .pubmed_coordinator import PubMedCoordinationError
 
 
 _EUTILS_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
@@ -33,10 +37,14 @@ class PubMedSettings:
 
     @classmethod
     def from_environment(cls) -> "PubMedSettings":
+        return cls.from_mapping(os.environ)
+
+    @classmethod
+    def from_mapping(cls, environ: Mapping[str, str]) -> "PubMedSettings":
         return cls(
-            email=os.getenv("NCBI_EMAIL", "").strip(),
-            api_key=os.getenv("NCBI_API_KEY", "").strip() or None,
-            tool=os.getenv("NCBI_TOOL", "report-agent").strip() or "report-agent",
+            email=environ.get("NCBI_EMAIL", "").strip(),
+            api_key=environ.get("NCBI_API_KEY", "").strip() or None,
+            tool=environ.get("NCBI_TOOL", "report-agent").strip() or "report-agent",
         )
 
 
@@ -124,12 +132,18 @@ class PubMedClient:
         request: Callable[..., httpx.Response] = httpx.get,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        coordinator: Any = None,
+        owner_user_id: str = 'local-user',
     ) -> None:
         self._settings_factory = settings_factory
         self._request = request
         self._monotonic = monotonic
         self._sleep = sleep
         self._last_request_at: float | None = None
+        self.coordinator = coordinator
+        self.owner_user_id = owner_user_id
+        if coordinator is not None and not owner_user_id.strip():
+            raise ValueError('PubMed search caching requires an authenticated owner.')
 
     def _get(self, endpoint: str, params: dict[str, str | int]) -> httpx.Response:
         settings = self._settings_factory()
@@ -156,9 +170,15 @@ class PubMedClient:
                 timeout=_REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
-        except httpx.HTTPError as error:
-            raise PubMedRequestError(f"PubMed request failed: {error}") from error
+        except httpx.HTTPStatusError as error:
+            raise PubMedRequestError(f"PubMed request failed (HTTP {error.response.status_code}).") from None
+        except httpx.HTTPError:
+            raise PubMedRequestError('PubMed could not complete the request; please try again later.') from None
+        except PubMedCoordinationError as error:
+            raise PubMedRequestError(str(error)) from None
         self._last_request_at = self._monotonic()
+        if len(response.content) > 2 * 1024 * 1024:
+            raise PubMedRequestError('PubMed returned an oversized response.')
         return response
 
     def search(
@@ -169,6 +189,14 @@ class PubMedClient:
         published_after: str | None = None,
         published_before: str | None = None,
     ) -> list[dict[str, Any]]:
+        if not query.strip() or len(query) > 2000 or type(limit) is not int or not 1 <= limit <= 10:
+            raise PubMedRequestError('PubMed requires a bounded nonblank query and 1–10 results.')
+        cache_key = ['search', query, limit, published_after, published_before]
+        cache_scope = 'owner:' + self.owner_user_id
+        if self.coordinator is not None:
+            cached = self.coordinator.get_record(cache_scope, cache_key)
+            if cached is not None:
+                return cached
         params: dict[str, str | int] = {
             "db": "pubmed",
             "term": query,
@@ -182,19 +210,34 @@ class PubMedClient:
             params["mindate"] = published_after.replace("-", "/")
         if published_before:
             params["maxdate"] = published_before.replace("-", "/")
-        search = self._get("esearch.fcgi", params).json().get("esearchresult") or {}
-        ids = [str(value) for value in list(search.get("idlist") or [])][:limit]
+        try:
+            search = self._get("esearch.fcgi", params).json()['esearchresult']
+            ids = search['idlist']
+            if not isinstance(ids, list) or any(not isinstance(value, str) or not value.isascii() or not value.isdigit() or len(value) > 12 for value in ids):
+                raise ValueError
+            ids = ids[:limit]
+        except (ValueError, KeyError, TypeError):
+            raise PubMedRequestError('PubMed returned invalid search data.') from None
         if not ids:
+            if self.coordinator is not None:
+                self.coordinator.put_record(cache_scope, cache_key, [], 300)
             return []
-        summary = self._get(
-            "esummary.fcgi",
-            {"db": "pubmed", "id": ",".join(ids), "retmode": "json"},
-        ).json().get("result") or {}
+        try:
+            summary = self._get('esummary.fcgi', {'db': 'pubmed', 'id': ','.join(ids), 'retmode': 'json'}).json()['result']
+            if not isinstance(summary, dict) or 'error' in summary:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise PubMedRequestError('PubMed returned invalid summary data.') from None
         records: list[dict[str, Any]] = []
         for pmid in ids:
-            record = dict(summary.get(pmid) or {})
+            record = summary.get(pmid) or {}
+            if not isinstance(record, dict) or 'error' in record:
+                raise PubMedRequestError('PubMed returned invalid summary data.')
             if not record:
                 continue
+            if any(record.get(field) is not None and not isinstance(record[field], list)
+                   for field in ('authors', 'articleids')):
+                raise PubMedRequestError('PubMed returned invalid summary data.')
             authors = [
                 str(author.get("name") or "")[:200]
                 for author in list(record.get("authors") or [])[:_MAX_AUTHORS]
@@ -217,16 +260,25 @@ class PubMedClient:
                     "pubmed_url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
                 }
             )
+        if self.coordinator is not None:
+            self.coordinator.put_record(cache_scope, cache_key, records, 300)
         return records
 
     def open_article(self, pmid: str) -> dict[str, Any]:
+        if not isinstance(pmid, str) or not pmid.isascii() or not pmid.isdigit() or not 1 <= len(pmid) <= 12:
+            raise PubMedRequestError('PubMed requires one valid PMID.')
+        cache_key = ['article', pmid]
+        if self.coordinator is not None:
+            cached = self.coordinator.get_record('public-article', cache_key)
+            if cached is not None:
+                return cached
         response = self._get(
             "efetch.fcgi",
             {"db": "pubmed", "id": pmid, "retmode": "xml"},
         )
         try:
-            root = ElementTree.fromstring(response.text)
-        except ElementTree.ParseError as error:
+            root = SafeElementTree.fromstring(response.text)
+        except (ElementTree.ParseError, DefusedXmlException) as error:
             raise PubMedRequestError("PubMed returned invalid article XML.") from error
         article = root.find("./PubmedArticle")
         if article is None:
@@ -234,4 +286,6 @@ class PubMedClient:
         result = _article_from_xml(article)
         if result["pmid"] != pmid:
             raise PubMedRequestError(f"PubMed returned an unexpected article for {pmid}.")
+        if self.coordinator is not None:
+            self.coordinator.put_record('public-article', cache_key, result, 3600)
         return result

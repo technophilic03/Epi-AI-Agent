@@ -137,7 +137,7 @@ class ToolRegistry:
         tool = self._require_tool(name)
 
         try:
-            validated = tool.spec.args_model.model_validate(arguments)
+            validated = tool.spec.args_model.model_validate(arguments, context=context)
         except ValidationError as error:
             schema = tool.spec.args_model.model_json_schema()
             issues = []

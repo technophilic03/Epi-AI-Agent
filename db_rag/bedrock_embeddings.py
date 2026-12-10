@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from copy import copy
+from decimal import Decimal
 import json
 from typing import Any, Literal
 
@@ -37,6 +39,7 @@ class BedrockCohereEmbeddingFunction(EmbeddingFunction[Documents]):
         if model_name != MODEL_NAME or type(dimensions) is not int or dimensions != DIMENSIONS:
             raise ValueError("Bedrock Cohere embeddings require Embed v4 with 1536 dimensions.")
 
+        self._cost_tracker = None
         self._client = client
         if client is None and api_key.strip():
             from botocore.config import Config
@@ -54,6 +57,12 @@ class BedrockCohereEmbeddingFunction(EmbeddingFunction[Documents]):
                     retries={"total_max_attempts": 1},
                 ),
             )
+
+    def with_cost_tracker(self, tracker):
+        """Bind conversation accounting without persisting hooks in Chroma."""
+        bound = copy(self)
+        bound._cost_tracker = tracker
+        return bound
 
     @staticmethod
     def name() -> str:
@@ -96,6 +105,21 @@ class BedrockCohereEmbeddingFunction(EmbeddingFunction[Documents]):
         return vectors
 
     def _embed_batch(self, batch: list[str], input_type: str) -> list[list[float]]:
+        tracker = self._cost_tracker
+        identifier = tracker.start("embedding", MODEL_NAME) if tracker else None
+        cost = None
+        try:
+            vectors, token_count = self._invoke_batch(batch, input_type)
+            if token_count is not None:
+                # Existing reviewed us-east-1 token and per-embedding SKUs.
+                cost = (Decimal(token_count) * Decimal("0.12") / Decimal(1_000_000)
+                        + Decimal(len(batch)) * Decimal("0.00000002"))
+            return vectors
+        finally:
+            if tracker:
+                tracker.finish(identifier, cost)
+
+    def _invoke_batch(self, batch: list[str], input_type: str) -> tuple[list[list[float]], int | None]:
         with timing_stage(
             "db_rag.embedding", provider="bedrock", model=MODEL_NAME, batch_size=len(batch)
         ):
@@ -136,4 +160,11 @@ class BedrockCohereEmbeddingFunction(EmbeddingFunction[Documents]):
             ):
                 raise ValueError("Bedrock returned an invalid embedding value.")
             vectors.append([float(value) for value in vector])
-        return vectors
+        metadata = response.get("ResponseMetadata")
+        headers = metadata.get("HTTPHeaders") if isinstance(metadata, dict) else None
+        raw_tokens = headers.get("x-amzn-bedrock-input-token-count") if isinstance(headers, dict) else None
+        token_count = None
+        if (isinstance(raw_tokens, str) and 0 < len(raw_tokens) <= 12
+                and raw_tokens.isascii() and raw_tokens.isdigit()):
+            token_count = int(raw_tokens)
+        return vectors, token_count

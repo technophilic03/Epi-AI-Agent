@@ -21,8 +21,8 @@ function ActivityTimelineItem({ activity }: { activity: ActivityItemType }) {
   );
 }
 
-export default function AgentActivityTimeline({ run }: { run: ActivityRun }) {
-  const active = isActive(run.state);
+export default function AgentActivityTimeline({ run, analysisStatus }: { run: ActivityRun; analysisStatus?: string }) {
+  const active = isActive(run.state) || Boolean(analysisStatus);
   const previousState = useRef(run.state);
   const [expanded, setExpanded] = useState(active);
   const activities = useMemo(
@@ -35,7 +35,7 @@ export default function AgentActivityTimeline({ run }: { run: ActivityRun }) {
   const historyActivities = liveActivity
     ? activities.filter((activity) => activity.id !== liveActivity.id)
     : activities;
-  const latestLabel = liveActivity?.label ?? "Working on your request";
+  const latestLabel = analysisStatus ?? liveActivity?.label ?? "Working on your request";
   const indicatorStatus = liveActivity?.status ?? (run.state === "waiting" ? "waiting" : "running");
 
   useEffect(() => {

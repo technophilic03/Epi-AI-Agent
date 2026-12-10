@@ -25,6 +25,7 @@ _LABELS = {
     ),
     "dbrag-open_artifact": ToolActivityLabels("Opening database evidence"),
     "dbrag-search_catalog": ToolActivityLabels("Searching the data catalog"),
+    "dbrag-assess_requirements": ToolActivityLabels("Checking requested fields"),
     "dbrag-inspect_table": ToolActivityLabels("Inspecting a database table"),
     "dbrag-find_join_paths": ToolActivityLabels(
         "Finding relationships between tables"

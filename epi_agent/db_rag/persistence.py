@@ -316,12 +316,13 @@ def _build_schema_from_sources(
             if value is not None and value != "":
                 meta[field] = value
         if dtypes is not None:
-            meta["dataType"] = str(dtypes[column_name])
+            dtype = dtypes[column_name]
+            meta["dataType"] = str(getattr(dtype, "pyarrow_dtype", dtype))
         schema[column_key] = meta
     return schema
 
 
-def persist_sql_subset_artifact(
+def persist_subset_artifact(
     state: dict[str, Any],
     candidate: Any,
     approved_selection: dict[str, Any],
@@ -337,6 +338,8 @@ def persist_sql_subset_artifact(
     dataset_id: str | None = None,
     dataset_name: str | None = None,
     exact_sql: str | None = None,
+    extraction_artifact: Any = None,
+    nhanes_mcp: dict[str, Any] | None = None,
     predecessor_dataset_id: str | None = None,
     predecessor_dataset_version: int | None = None,
     relationship_metrics: list[dict[str, Any]] | None = None,
@@ -405,12 +408,21 @@ def persist_sql_subset_artifact(
         ).strip()
     )
     dataframe = _read_value(execution_result, "dataframe")
-    reconciliation = _reconcile_output_columns(
-        dataframe,
-        selected_columns,
-        schema_catalog=schema_catalog,
-        sql=persisted_sql,
-    )
+    if extraction_artifact:
+        record = extraction_artifact.content
+        if list(dataframe.columns) != record["projection"]:
+            raise ValueError("Python preparation differs from the reviewed projection.")
+        fields = {c.get("output_column") or c["column"]: c for c in selected_columns}
+        sources = {name: {"position": i, "source_fields": [
+            {key: fields[name][key] for key in ("source","table","column")}
+        ]} for i, name in enumerate(dataframe.columns) if name in fields}
+        schema = _build_schema_from_sources(dataframe[list(sources)], selected_columns, sources, schema_catalog=schema_catalog)
+        for name, description in record["derived_outputs"].items():
+            schema[name] = {"description": description, "dataType": str(dataframe[name].dtype)}
+            sources[name] = {"position": dataframe.columns.get_loc(name), "derivation": description}
+        reconciliation = {"schema": schema, "output_column_sources": sources, "warnings": []}
+    else:
+        reconciliation = _reconcile_output_columns(dataframe, selected_columns, schema_catalog=schema_catalog, sql=persisted_sql)
     reconciliation_warnings = list(reconciliation["warnings"])
     for warning in list(post_sql_warnings or []):
         if isinstance(warning, dict):
@@ -427,14 +439,16 @@ def persist_sql_subset_artifact(
         seen_warning_keys.add(warning_key)
         deduplicated_warnings.append(dict(warning))
     provenance: dict[str, Any] = {
-        "source": "db_rag_sql",
+        "source": "nhanes_mcp" if nhanes_mcp else "db_rag_sql",
+        **({"nhanes_mcp": nhanes_mcp} if nhanes_mcp else {}),
         "study_id": normalized_study_id,
         "thread_id": thread_id,
         "source_question": source_question,
         "goal_text": goal_text,
         "name": resolved_dataset_name,
         "description": resolved_dataset_name,
-        "sql": persisted_sql,
+        **({"extraction_code_id": extraction_artifact.id, "extraction_code_version": extraction_artifact.version,
+            "language": "python", "code_sha256": extraction_artifact.content["code_sha256"]} if extraction_artifact else {"sql": persisted_sql}),
         "source_tables": _string_list(
             _read_value(execution_result, "source_tables", [])
             or _read_value(candidate, "tables", [])
@@ -452,9 +466,7 @@ def persist_sql_subset_artifact(
         "selection_artifact_id": str(
             selection_artifact_id or ""
         ).strip(),
-        "sql_candidate_artifact_id": str(
-            sql_candidate_artifact_id or ""
-        ).strip(),
+        **({} if extraction_artifact else {"sql_candidate_artifact_id": str(sql_candidate_artifact_id or "").strip()}),
         "feedback_history": list(
             _read_value(approved_selection, "feedback_history", []) or []
         ),
@@ -534,6 +546,53 @@ def persist_sql_subset_artifact(
         ),
         artifact,
         None,
+    )
+
+
+def persist_sql_subset_artifact(
+    state: dict[str, Any],
+    candidate: Any,
+    approved_selection: dict[str, Any],
+    execution_result: Any,
+    *,
+    schema_catalog: SchemaCatalog,
+    study_id: str,
+    selection_artifact_id: str | None,
+    sql_candidate_artifact_id: str | None,
+    plan_id: str | None = None,
+    plan_version: int | None = None,
+    sql_version: int | None = None,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+    exact_sql: str | None = None,
+    nhanes_mcp: dict[str, Any] | None = None,
+    predecessor_dataset_id: str | None = None,
+    predecessor_dataset_version: int | None = None,
+    relationship_metrics: list[dict[str, Any]] | None = None,
+    post_sql_warnings: list[dict[str, Any]] | None = None,
+    join_expansion: dict[str, float] | None = None,
+    grain_columns: list[str] | None = None,
+    runtime_root: Any = None,
+    make_active: bool = True,
+    stage_only: bool = False,
+    artifact_version: int | None = None,
+    artifact_status: str | None = None,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    StagedDatasetArtifact | None,
+]:
+    """Persist a historical SQL result with its original public call signature."""
+    return persist_subset_artifact(
+        state, candidate, approved_selection, execution_result,
+        schema_catalog=schema_catalog, study_id=study_id, selection_artifact_id=selection_artifact_id,
+        sql_candidate_artifact_id=sql_candidate_artifact_id, plan_id=plan_id, plan_version=plan_version,
+        sql_version=sql_version, dataset_id=dataset_id, dataset_name=dataset_name, exact_sql=exact_sql,
+        nhanes_mcp=nhanes_mcp, predecessor_dataset_id=predecessor_dataset_id,
+        predecessor_dataset_version=predecessor_dataset_version, relationship_metrics=relationship_metrics,
+        post_sql_warnings=post_sql_warnings, join_expansion=join_expansion, grain_columns=grain_columns,
+        runtime_root=runtime_root, make_active=make_active, stage_only=stage_only,
+        artifact_version=artifact_version, artifact_status=artifact_status,
     )
 
 

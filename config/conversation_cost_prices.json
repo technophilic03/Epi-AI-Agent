@@ -1,0 +1,47 @@
+{
+  "reviewed_on": "2026-12-01",
+  "currency": "USD",
+  "region": "us-east-1",
+  "sources": [
+    "https://aws.amazon.com/bedrock/pricing/",
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html",
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html",
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html",
+    "https://platform.claude.com/docs/en/about-claude/pricing"
+  ],
+  "models": {
+    "deepseek.v3.2": {
+      "input": "0.62",
+      "output": "1.85"
+    },
+    "minimax.minimax-m2.5": {
+      "input": "0.30",
+      "output": "1.20"
+    },
+    "qwen.qwen3-coder-next": {
+      "input": "0.50",
+      "output": "1.20"
+    },
+    "google.gemma-4-31b": {
+      "input": "0.14",
+      "output": "0.40"
+    },
+    "anthropic.claude-sonnet-5-5": {
+      "input": "2.20",
+      "output": "11.00",
+      "cache_read": "0.11"
+    },
+    "openai.gpt-5.6-terra": {
+      "input": "2.20",
+      "output": "13.20",
+      "cache_read": "0.22",
+      "long_context_threshold": 272000,
+      "long_input": "4.40",
+      "long_output": "19.80",
+      "long_cache_read": "0.44",
+      "cache_creation": "2.75",
+      "long_cache_creation": "5.50"
+    }
+  },
+  "cache_creation_note": "GPT-5.6 Terra supports only a 30-minute cache TTL and implicit caching; normalized cache_creation usage uses its reviewed 1.25x input write price. Sonnet 5.5 US pricing includes the 10% geographic premium; cache writes remain unpriced because normalized usage does not identify the 5-minute versus 1-hour TTL. Other models without reviewed cache prices remain unpriced."
+}

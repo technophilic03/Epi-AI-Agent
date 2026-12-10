@@ -18,6 +18,13 @@ def _safe_path_component(value: str, *, label: str) -> str:
     return component
 
 
+def owner_storage_key(owner_user_id: str) -> str:
+    owner = str(owner_user_id or "").strip()
+    if not owner:
+        raise ValueError("owner_user_id is required")
+    return hashlib.sha256(owner.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ThreadStorageScope:
     owner_user_id: str
@@ -58,6 +65,6 @@ class UserStorageLayout:
         safe_thread = _safe_path_component(thread_id, label="thread_id")
         if not owner:
             raise ValueError("owner_user_id is required")
-        owner_hash = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+        owner_hash = owner_storage_key(owner)
         root = self.runtime_root / "users" / owner_hash / "threads" / safe_thread
         return ThreadStorageScope(owner, safe_thread, root)

@@ -21,7 +21,32 @@ RunState = Literal[
 ]
 
 
+class CognitoPublicConfig(BaseModel):
+    authority: str
+    client_id: str
+    logout_endpoint: str
+    redirect_uri: str
+    post_logout_redirect_uri: str
+
+
+class PublicAppConfig(BaseModel):
+    auth_mode: Literal["local", "cognito"]
+    provider_key_required: bool
+    cognito: CognitoPublicConfig | None = None
+
+
+class ReadinessStatus(BaseModel):
+    status: Literal["ready", "maintenance"]
+    release_id: str
+
+
+class DeploymentStatus(ReadinessStatus):
+    maintenance: bool
+    active_runs: int
+
+
 class RunStatus(BaseModel):
+    analysis_phase: Literal["waiting_for_capacity", "queued", "running"] | None = None
     state: RunState
     steps: int = 0
     error: str | None = None
@@ -175,6 +200,9 @@ class DatasetPlanReviewView(BaseModel):
 
     dataset_title: str
     goal: str
+    cycles: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    technical_details: str = ""
     concept_groups: list[dict[str, Any]]
     selected_fields: list[str]
     filters: list[dict[str, Any]]
@@ -225,8 +253,12 @@ class DatasetProvenance(BaseModel):
 
     dataset_id: str = Field(min_length=1)
     dataset_version: int = Field(ge=1)
-    sql: str = Field(min_length=1)
-    sql_artifact: ProvenanceArtifactIdentity
+    language: Literal["sql", "python"]
+    code: str = Field(min_length=1)
+    code_artifact: ProvenanceArtifactIdentity
+    code_sha256: str
+    sql: str | None = Field(default=None, min_length=1)
+    sql_artifact: ProvenanceArtifactIdentity | None = None
     sql_sha256: str | None = None
 
 
@@ -452,6 +484,22 @@ class AgentModelUsage(BaseModel):
     actual_openrouter_cost_usd: float | None = Field(default=None, ge=0)
 
 
+class ConversationCost(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    currency: Literal["USD"] = "USD"
+    estimated_total_usd: float | None = Field(default=None, ge=0)
+    model_cost_usd: float = Field(default=0, ge=0)
+    embedding_cost_usd: float = Field(default=0, ge=0)
+    search_cost_usd: float = Field(default=0, ge=0)
+    tracked_calls: int = Field(default=0, ge=0)
+    pending_calls: int = Field(default=0, ge=0)
+    unpriced_calls: int = Field(default=0, ge=0)
+    is_partial: bool = False
+    tracking_started_at: str | None = None
+    message: str | None = None
+
+
 class ApiThreadState(BaseModel):
     thread_id: str
     run: RunStatus
@@ -471,6 +519,7 @@ class ApiThreadState(BaseModel):
     model_available: bool = True
     model_replacement_required: bool = False
     agent_usage: AgentModelUsage | AgentUsage | None = None
+    conversation_cost: ConversationCost | None = None
     embedding_startup_status: EmbeddingStartupStatus = Field(
         default_factory=silent_embedding_startup_status
     )

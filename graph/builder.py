@@ -51,6 +51,9 @@ def build_graph(
     max_iterations: int = DEFAULT_EPI_AGENT_MAX_ITERATIONS,
     python_runtime: LocalPythonRuntime | None = None,
     activity_sink: ActivitySink = NULL_ACTIVITY_SINK,
+    web_search: Any = None,
+    pubmed_client: Any = None,
+    pubmed_enabled: bool | None = None,
 ) -> CompiledStateGraph:
     """Compile the single checkpointed EpiAgent used by FastAPI."""
 
@@ -111,6 +114,9 @@ def build_graph(
         checkpointer=SqliteSaver(connection),
         max_iterations=max_iterations,
         activity_sink=activity_sink,
+        web_search=web_search,
+        pubmed_client=pubmed_client,
+        pubmed_enabled=pubmed_enabled,
     )
 
 

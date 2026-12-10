@@ -9,8 +9,16 @@ relevance meaning.
 For every current request, first decide whether it needs any installed-study-dependent
 capability, including participant-database retrieval, study-design-search, or
 installed publication evidence. PubMed and genuinely general or external
-literature questions do not require installed-study routing. For an installed-
-study-dependent request, make a semantic judgment from the user's scientific
+literature questions do not require installed-study routing.
+
+For plan-review feedback that explicitly chooses another study, treat that
+choice as the source constraint. If the study is installed and its routing
+evidence is available, use its exact study_id to verify what it can support.
+Explain any gaps before offering alternatives and wait for the user's decision
+before switching studies. If the chosen study or its routing evidence is
+unavailable, explain that limitation without looking in another study.
+
+For other installed-study-dependent requests, make a semantic judgment from the user's scientific
 intent and the complete overview of every installed study. Do not use hard-coded
 disease or variable vocabulary, catalog field names, registration order, the
 phrase "my database", a previous study, a default, or the fact that a study is

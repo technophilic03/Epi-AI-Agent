@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import inspect
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 from fastapi import (
@@ -18,10 +20,11 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 
-from api.deployment import cors_allow_origin_regex
-from api.auth import RequestIdentity, local_request_identity
+from api.deployment import DeploymentState, cors_allow_origin_regex
+from api.frontend_delivery import FrontendAssets
+from api.feedback import FeedbackEmailResolver, FeedbackStore, install_feedback_routes
+from api.auth import RequestIdentity, TokenVerifier, local_request_identity, request_identity_dependency
 from api.runtime import (
     CancellationRestoreError,
     ModelReplacementRequiredError,
@@ -32,6 +35,9 @@ from api.runtime import (
 )
 from api.schemas import (
     ApiThreadState,
+    DeploymentStatus,
+    PublicAppConfig,
+    ReadinessStatus,
     AttachmentUploadResult,
     CompletedAnalysisResult,
     ConversationHistoryResponse,
@@ -79,9 +85,12 @@ def _content_disposition(disposition: str, filename: str) -> str:
 
 
 class AttachmentRequestBodyLimitMiddleware:
-    def __init__(self, app: Any, *, max_bytes: int) -> None:
+    def __init__(
+        self, app: Any, *, max_bytes: int, authorize_upload: Callable | None = None,
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.authorize_upload = authorize_upload
 
     async def __call__(self, scope, receive, send) -> None:
         is_attachment_upload = (
@@ -97,6 +106,15 @@ class AttachmentRequestBodyLimitMiddleware:
             key.lower(): value
             for key, value in list(scope.get("headers") or [])
         }
+        if self.authorize_upload is not None:
+            try:
+                self.authorize_upload(scope, headers)
+            except HTTPException as exc:
+                response = JSONResponse(
+                    status_code=exc.status_code, content={"detail": exc.detail},
+                )
+                await response(scope, receive, send)
+                return
         declared_length = headers.get(b"content-length")
         if declared_length is not None:
             try:
@@ -188,15 +206,56 @@ async def _read_bounded_attachment_uploads(
 def create_app(
     runtime: ReportAgentApiRuntime,
     *,
-    provider_api_key: str,
+    provider_api_key: str = "server-managed",
+    token_verifier: TokenVerifier | None = None,
+    public_config: PublicAppConfig | None = None,
+    deployment_state: DeploymentState | None = None,
     static_dir: Path | None = None,
+    static_releases_dir: Path | None = None,
     cors_origin_regex: str | None = None,
+    feedback_store: FeedbackStore | None = None,
+    feedback_email_resolver: FeedbackEmailResolver | None = None,
 ) -> FastAPI:
     app = FastAPI(title="RePORT Agent API")
+    require_identity = (
+        request_identity_dependency(token_verifier)
+        if token_verifier is not None
+        else local_request_identity
+    )
+    public_config = public_config or PublicAppConfig(auth_mode="local", provider_key_required=False)
+    deployment_state = deployment_state or DeploymentState.from_environ(os.environ)
     attachment_limits = runtime.attachment_limits
+    install_feedback_routes(app, require_identity, feedback_store, feedback_email_resolver)
+
+    @app.middleware("http")
+    async def reject_unsafe_requests_during_maintenance(request: Request, call_next) -> Response:
+        if (
+            deployment_state.maintenance_enabled()
+            and request.method not in {"GET", "HEAD", "OPTIONS"}
+        ):
+            return JSONResponse(
+                status_code=503,
+                headers={"Retry-After": "30"},
+                content={"detail": {"code": "DEPLOYMENT_MAINTENANCE"}},
+            )
+        return await call_next(request)
+
+    def authorize_upload(scope, headers) -> None:
+        match = re.fullmatch(r"/api/threads/([^/]+)/attachments", scope.get("path", ""))
+        if match is None:
+            return
+        identity = require_identity(
+            authorization=headers.get(b"authorization", b"").decode("latin-1") or None,
+            x_epi_session_id=headers.get(b"x-epi-session-id", b"").decode("latin-1") or None,
+        )
+        try:
+            runtime.authorize_thread(identity, match.group(1))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found") from exc
 
     app.add_middleware(
         AttachmentRequestBodyLimitMiddleware,
+        authorize_upload=authorize_upload if token_verifier is not None else None,
         max_bytes=(
             attachment_limits.max_message_bytes
             + _MULTIPART_OVERHEAD_BYTES
@@ -228,11 +287,41 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    api = APIRouter(dependencies=[Depends(local_request_identity)])
+    @app.get("/api/readiness", response_model=ReadinessStatus)
+    def readiness() -> ReadinessStatus | JSONResponse:
+        maintenance = deployment_state.maintenance_enabled()
+        status = ReadinessStatus(
+            status="maintenance" if maintenance else "ready",
+            release_id=deployment_state.release_id,
+        )
+        if maintenance:
+            return JSONResponse(status_code=503, content=status.model_dump())
+        return status
+
+    @app.get("/api/ops/deployment-status", response_model=DeploymentStatus)
+    def deployment_status() -> DeploymentStatus:
+        maintenance = deployment_state.maintenance_enabled()
+        return DeploymentStatus(
+            status="maintenance" if maintenance else "ready",
+            release_id=deployment_state.release_id,
+            maintenance=maintenance,
+            active_runs=runtime.active_run_count(),
+        )
+
+    @app.get("/api/public-config", response_model=PublicAppConfig)
+    def get_public_config() -> PublicAppConfig:
+        return public_config
+
+    api = APIRouter(dependencies=[Depends(require_identity)])
+
+    @api.delete("/api/session", status_code=204)
+    def release_session(identity: RequestIdentity = Depends(require_identity)) -> Response:
+        runtime.release_session(identity.owner_user_id, identity.session_id)
+        return Response(status_code=204)
 
     @api.get("/api/conversations", response_model=ConversationHistoryResponse)
     def list_conversations(
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ConversationHistoryResponse:
         return ConversationHistoryResponse(
             items=[item.__dict__ for item in runtime.list_conversations(identity)]
@@ -242,7 +331,7 @@ def create_app(
     def rename_conversation(
         thread_id: str,
         request: RenameConversationRequest,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ):
         record = runtime.rename_conversation(identity, thread_id, request.title)
         if record is None:
@@ -252,7 +341,7 @@ def create_app(
     @api.post("/api/conversations/{thread_id}/open")
     def open_conversation(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ):
         record = runtime.open_conversation(identity, thread_id)
         if record is None:
@@ -262,7 +351,7 @@ def create_app(
     @api.post("/api/conversations/{thread_id}/archive")
     def archive_conversation(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ):
         try:
             record = runtime.archive_conversation(identity, thread_id)
@@ -278,7 +367,7 @@ def create_app(
     @api.post("/api/conversations/{thread_id}/restore")
     def restore_conversation(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ):
         try:
             record = runtime.restore_conversation(identity, thread_id)
@@ -294,7 +383,7 @@ def create_app(
     @api.delete("/api/conversations/{thread_id}", status_code=204)
     def delete_conversation(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             deleted = runtime.delete_conversation(identity, thread_id)
@@ -307,7 +396,7 @@ def create_app(
     @api.post("/api/threads")
     def create_thread(
         request: CreateThreadRequest | None = None,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> CreateThreadResponse:
         settings = {"model_name": request.model_name} if request and request.model_name else None
         try:
@@ -317,26 +406,30 @@ def create_app(
 
     @api.get("/api/runtime")
     def runtime_info(
-        _identity: RequestIdentity = Depends(local_request_identity),
+        _identity: RequestIdentity = Depends(require_identity),
     ) -> RuntimeInfo:
         return runtime.runtime_info()
 
     @api.get("/api/runtime/options")
     def runtime_options(
-        _identity: RequestIdentity = Depends(local_request_identity),
+        _identity: RequestIdentity = Depends(require_identity),
     ) -> RuntimeOptions:
         return runtime.runtime_options()
 
     @api.get("/api/threads/{thread_id}/state")
     def get_thread_state(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ApiThreadState:
         try:
             return runtime.state(
                 identity,
                 thread_id,
-                provider_api_key=provider_api_key,
+                # Omitting the context keeps state projection read-only: the
+                # runtime neither builds a graph nor recovers pending nodes.
+                provider_api_key=(
+                    None if deployment_state.maintenance_enabled() else provider_api_key
+                ),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Conversation not found") from exc
@@ -349,7 +442,7 @@ def create_app(
         thread_id: str,
         http_request: Request,
         files: list[UploadFile] = File(...),
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> AttachmentUploadResult:
         try:
             runtime.authorize_thread(identity, thread_id)
@@ -388,7 +481,7 @@ def create_app(
     def discard_staged_attachment(
         thread_id: str,
         attachment_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             runtime.discard_staged_attachment(identity, thread_id, attachment_id)
@@ -403,7 +496,7 @@ def create_app(
     def get_conversation_attachment(
         thread_id: str,
         attachment_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             artifact = runtime.conversation_attachment_bytes(
@@ -432,7 +525,7 @@ def create_app(
         thread_id: str,
         dataset_id: str,
         limit: int = 100,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> DatasetPreview:
         try:
             return runtime.dataset_preview(identity, thread_id, dataset_id, limit=limit)
@@ -451,7 +544,7 @@ def create_app(
     def dataset_schema(
         thread_id: str,
         dataset_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> DatasetSchemaResponse:
         try:
             return runtime.dataset_schema(identity, thread_id, dataset_id)
@@ -466,11 +559,12 @@ def create_app(
     @api.get(
         "/api/threads/{thread_id}/datasets/{dataset_id}/provenance",
         response_model=DatasetProvenance,
+        response_model_exclude_none=True,
     )
     def dataset_provenance(
         thread_id: str,
         dataset_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> DatasetProvenance:
         try:
             return runtime.dataset_provenance(identity, thread_id, dataset_id)
@@ -486,7 +580,7 @@ def create_app(
     def analysis_result(
         thread_id: str,
         analysis_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> CompletedAnalysisResult:
         try:
             return runtime.analysis_result(identity, thread_id, analysis_id)
@@ -499,7 +593,7 @@ def create_app(
     def dataset_download(
         thread_id: str,
         dataset_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             content = runtime.dataset_csv_bytes(identity, thread_id, dataset_id)
@@ -522,7 +616,7 @@ def create_app(
     def file_artifact(
         thread_id: str,
         artifact_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             artifact = runtime.file_artifact_bytes(identity, thread_id, artifact_id)
@@ -552,7 +646,7 @@ def create_app(
         thread_id: str,
         artifact_id: str,
         limit: int = 100,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> TablePreview:
         try:
             return runtime.table_preview(identity, thread_id, artifact_id, limit=limit)
@@ -565,7 +659,7 @@ def create_app(
     def submit_message(
         thread_id: str,
         request: SubmitMessageRequest,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ApiThreadState:
         provider_key = provider_key_for_work(identity, thread_id)
         try:
@@ -595,9 +689,11 @@ def create_app(
     @api.post("/api/threads/{thread_id}/cancel")
     def cancel_run(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ApiThreadState:
         try:
+            if token_verifier is not None:
+                runtime.authorize_thread(identity, thread_id)
             cancel_run_parameters = inspect.signature(runtime.cancel_run).parameters
             if len(cancel_run_parameters) == 1:
                 return runtime.cancel_run(thread_id)
@@ -618,7 +714,7 @@ def create_app(
         thread_id: str,
         interrupt_id: str,
         request: ResumeInterruptRequest,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ResumeInterruptAccepted:
         provider_key = provider_key_for_work(identity, thread_id)
         try:
@@ -642,7 +738,7 @@ def create_app(
     @api.post("/api/threads/{thread_id}/reset")
     def reset_thread(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> ResetThreadResponse:
         try:
             return ResetThreadResponse(thread_id=runtime.reset(identity, thread_id))
@@ -652,7 +748,7 @@ def create_app(
     @api.get("/api/threads/{thread_id}/export")
     def export_thread(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             content = json.dumps(runtime.export_thread(identity, thread_id), indent=2).encode("utf-8")
@@ -669,7 +765,7 @@ def create_app(
     @api.get("/api/threads/{thread_id}/export.zip")
     def export_thread_archive(
         thread_id: str,
-        identity: RequestIdentity = Depends(local_request_identity),
+        identity: RequestIdentity = Depends(require_identity),
     ) -> Response:
         try:
             content = runtime.export_thread_archive(identity, thread_id)
@@ -684,12 +780,17 @@ def create_app(
         )
 
     app.include_router(api)
-    _mount_static_frontend(app, static_dir)
+    _mount_static_frontend(app, static_dir, static_releases_dir=static_releases_dir)
 
     return app
 
 
-def _mount_static_frontend(app: FastAPI, static_dir: str | Path | None) -> None:
+def _mount_static_frontend(
+    app: FastAPI,
+    static_dir: str | Path | None,
+    *,
+    static_releases_dir: Path | None = None,
+) -> None:
     if static_dir is None:
         return
 
@@ -702,16 +803,16 @@ def _mount_static_frontend(app: FastAPI, static_dir: str | Path | None) -> None:
     if assets_path.exists():
         app.mount(
             "/assets",
-            StaticFiles(directory=assets_path),
+            FrontendAssets(directory=assets_path, releases_dir=static_releases_dir),
             name="frontend-assets",
         )
 
     @app.get("/", include_in_schema=False)
     def frontend_index() -> FileResponse:
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
 
     @app.get("/{frontend_path:path}", include_in_schema=False)
     def frontend_route(frontend_path: str) -> FileResponse:
         if frontend_path == "api" or frontend_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers={"Cache-Control": "no-cache"})

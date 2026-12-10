@@ -6,7 +6,9 @@ from typing import Any
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from epi_agent.dataset_requirements import clarification_facts
 from epi_agent.protocol import (
+    ArtifactRef,
     ToolContext,
     ToolExecutionError,
     ToolResult,
@@ -46,6 +48,7 @@ class ClarificationOptionArguments(BaseModel):
 class RequestClarificationArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    assessment_ref: ArtifactRef | None = Field(default=None, description="Exact dbrag-assess_requirements result for a participant-data clarification.")
     question: str = Field(max_length=2_000)
     reason: str = Field(default="", max_length=2_000)
     options: list[ClarificationOptionArguments] = Field(
@@ -95,6 +98,7 @@ def _is_agent_delegation_option(label: str) -> bool:
 class RequestClarificationTool:
     spec = ToolSpec(
         name="general-request_clarification",
+        evidence_capabilities=("clarify",),
         description=(
             "Pause for one user choice between two or more fixed, "
             "evidence-supported concrete options and resume this same reasoning "
@@ -111,9 +115,7 @@ class RequestClarificationTool:
         arguments: dict[str, Any],
         context: ToolContext,
     ) -> ToolResult:
-        del context
-        question = str(arguments["question"])
-        reason = str(arguments.get("reason") or "")
+        question, reason = clarification_facts(arguments, context)
         options = [dict(option) for option in list(arguments["options"])]
         response = interrupt(
             {
@@ -165,6 +167,17 @@ class RequestClarificationTool:
             exchange_answer = "Let the agent decide."
         else:
             message = f"Human clarification answer: {answer}"
+
+        message += (
+            " Treat this choice as the current user instruction for this clarification. "
+            "If it changes the analysis goal, reconcile the plan goal, eligibility filters, "
+            "joins and required fields with it. Preserve selected outputs unless the answer "
+            "explicitly changes them. To change an approved plan, save a linked revision "
+            "using its exact prior_id and prior_version, then use the existing plan review. "
+            "Do not extract an old plan whose preparation conflicts with the answer. "
+            "Once a compatible dataset is approved, continue the clarified analysis "
+            "instead of returning to the earlier goal."
+        )
 
         return ToolResult(
             message=message,

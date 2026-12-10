@@ -4,6 +4,7 @@ import AgentActivityTimeline from "./AgentActivityTimeline";
 import AttachmentComposer from "./AttachmentComposer";
 import AnalysisResultReview from "./AnalysisResultReview";
 import AppShell from "./AppShell";
+import Feedback from "./Feedback";
 import ClarificationTrace from "./ClarificationTrace";
 import { DEFAULT_API_BASE } from "./config";
 import ConversationMessage from "./ConversationMessage";
@@ -11,6 +12,7 @@ import DbRagReview from "./DbRagReview";
 import DbRagDatasetReview from "./DbRagDatasetReview";
 import Clarification from "./Clarification";
 import ConversationHistory from "./ConversationHistory";
+import ConversationCost from "./ConversationCost";
 import ModelOutputLimit from "./ModelOutputLimit";
 import EmbeddingFallbackNotice from "./EmbeddingFallbackNotice";
 import type {
@@ -27,10 +29,13 @@ import type {
 } from "./types";
 import { AGENT_DECIDE_ANSWER } from "./types";
 import type { FormEvent, KeyboardEvent } from "react";
+interface User { profile: { sub?: string; name?: string; email?: string } }
 
 interface Props {
   apiClient: ApiClient;
   loadConversationHistory?: boolean;
+  authenticatedUser?: User | null;
+  onSignOut?: () => Promise<void>;
 }
 
 interface TestProps {
@@ -41,6 +46,7 @@ interface TestProps {
 
 const POLL_INTERVAL_MS = 1000;
 const TITLE_POLL_TIMEOUT_MS = 120_000;
+const COST_POLL_TIMEOUT_MS = 602_000;
 const UNTITLED_CONVERSATION = "Untitled conversation";
 
 function assertNever(value: never): never {
@@ -104,8 +110,13 @@ function diagnosticText(value: unknown): string {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
-function activityStatusText(_state: ApiThreadState | null): string {
-  return "Working on your request.";
+function analysisStatusText(state: ApiThreadState | null): string | undefined {
+  if (state?.run.state !== "running") return;
+  switch (state.run.analysis_phase) {
+    case "waiting_for_capacity": return "Waiting for analysis capacity.";
+    case "queued": return "Your analysis is queued.";
+    case "running": return "Calculating your analysis.";
+  }
 }
 
 function isDatasetReviewCompletionMessage(
@@ -152,7 +163,22 @@ function ActivityMessage({ detail, steps, title }: ActivityMessageProps) {
 export default function App({
   apiClient,
   loadConversationHistory = true,
+  authenticatedUser = null,
+  onSignOut,
 }: Props) {
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
+
+  async function signOut() {
+    setIsSigningOut(true);
+    setSignOutFailed(false);
+    try {
+      await onSignOut?.();
+    } catch {
+      setSignOutFailed(true);
+      setIsSigningOut(false);
+    }
+  }
   const createThreadPromiseRef = useRef<Promise<string> | null>(null);
   const runtimeOptionsPromiseRef = useRef<ReturnType<
     typeof apiClient.getRuntimeOptions
@@ -164,6 +190,7 @@ export default function App({
   const selectedThreadIdRef = useRef<string | null>(null);
   const acceptedInterruptRef = useRef<{ threadId: string; interruptId: string } | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
+  const [newEmptyThreadId, setNewEmptyThreadId] = useState<string | null>(null);
   const fetchAttachmentBlob = useCallback(
     (attachmentId: string) => {
       if (!threadId) {
@@ -174,6 +201,11 @@ export default function App({
     [apiClient, threadId],
   );
   const [state, setState] = useState<ApiThreadState | null>(null);
+  const latestStateRef = useRef<ApiThreadState | null>(null);
+  latestStateRef.current = state;
+  const [costRefreshSequence, setCostRefreshSequence] = useState(0);
+  const handledCostRefreshRef = useRef(0);
+  const [costRefreshFailed, setCostRefreshFailed] = useState(false);
   const [runtimeOptions, setRuntimeOptions] = useState<RuntimeOptions | null>(
     null,
   );
@@ -260,6 +292,9 @@ export default function App({
         activeConversation &&
         activeConversation.title !== UNTITLED_CONVERSATION
       ) {
+        if (latestStateRef.current?.conversation_cost) {
+          setCostRefreshSequence((current) => current + 1);
+        }
         setTitlePollingThreadId((current) =>
           current === titlePollingThreadId ? null : current,
         );
@@ -267,6 +302,10 @@ export default function App({
       }
       if (Date.now() < deadline) {
         timeoutId = window.setTimeout(pollOnce, POLL_INTERVAL_MS);
+      } else {
+        setTitlePollingThreadId((current) =>
+          current === titlePollingThreadId ? null : current,
+        );
       }
     }
 
@@ -408,7 +447,10 @@ export default function App({
     selectedThreadIdRef.current = nextThreadId;
     acceptedInterruptRef.current = null;
     setThreadId(nextThreadId);
+    setNewEmptyThreadId(null);
     setState(null);
+    handledCostRefreshRef.current = costRefreshSequence;
+    setCostRefreshFailed(false);
     setReplacementModelName("");
     setPendingUserMessage(null);
     setSubmittedClarifications({});
@@ -532,8 +574,13 @@ export default function App({
     }
   }
 
+  const hasPendingCost = Boolean(state?.conversation_cost?.pending_calls);
+  const hasPendingTitleCost = Boolean(state?.conversation_cost && threadId && titlePollingThreadId === threadId);
+  const needsFinalCostRefresh = costRefreshSequence > handledCostRefreshRef.current;
+
   useEffect(() => {
-    if (!threadId || state?.run.state !== "running" || isCancelling) {
+    if (!threadId || isCancelling || isSubmitting || isResuming ||
+        (state?.run.state !== "running" && !hasPendingCost && !hasPendingTitleCost && !needsFinalCostRefresh)) {
       return;
     }
 
@@ -543,6 +590,7 @@ export default function App({
     let isCancelled = false;
     const generation = pollGenerationRef.current + 1;
     pollGenerationRef.current = generation;
+    const deadline = Date.now() + COST_POLL_TIMEOUT_MS;
 
     async function pollOnce() {
       try {
@@ -560,12 +608,16 @@ export default function App({
         ) {
           return;
         }
-        setError(null);
+        handledCostRefreshRef.current = costRefreshSequence;
+        setCostRefreshFailed(false);
+        if (state?.run.state === "running") setError(null);
 
-        if (nextState.run.state === "running") {
+        const costPending = Boolean(nextState.conversation_cost?.pending_calls) || hasPendingTitleCost;
+        if (nextState.run.state === "running" || (costPending && Date.now() < deadline)) {
           timeoutId = window.setTimeout(pollOnce, POLL_INTERVAL_MS);
-        } else if (loadConversationHistory) {
-          void refreshSavedConversations();
+        } else {
+          if (costPending) setCostRefreshFailed(true);
+          if (loadConversationHistory) void refreshSavedConversations();
         }
       } catch (pollError) {
         if (
@@ -574,8 +626,14 @@ export default function App({
           selectionGenerationRef.current === selectionGeneration &&
           selectedThreadIdRef.current === activeThreadId
         ) {
-          setError(errorMessage(pollError));
-          timeoutId = window.setTimeout(pollOnce, POLL_INTERVAL_MS);
+          if (state?.run.state === "running") {
+            setError(errorMessage(pollError));
+          } else {
+            setCostRefreshFailed(true);
+          }
+          if (state?.run.state === "running" || Date.now() < deadline) {
+            timeoutId = window.setTimeout(pollOnce, POLL_INTERVAL_MS);
+          }
         }
       }
     }
@@ -589,7 +647,8 @@ export default function App({
         window.clearTimeout(timeoutId);
       }
     };
-  }, [apiClient, isCancelling, state?.run.state, threadId]);
+  }, [apiClient, isCancelling, isSubmitting, isResuming, state?.run.state, threadId, hasPendingCost,
+    hasPendingTitleCost, needsFinalCostRefresh, costRefreshSequence]);
 
   async function handleRequestError(
     requestError: unknown,
@@ -630,7 +689,10 @@ export default function App({
     }
     createThreadPromiseRef.current ??= apiClient
       .createThread(executableSettings.model_name)
-      .then((response) => response.thread_id)
+      .then((response) => {
+        setNewEmptyThreadId(response.thread_id);
+        return response.thread_id;
+      })
       .catch((createError: unknown) => {
         createThreadPromiseRef.current = null;
         throw createError;
@@ -697,6 +759,7 @@ export default function App({
         origin_message_id: optimisticMessageId,
       })),
     };
+    pollGenerationRef.current += 1;
     setIsSubmitting(true);
     setPendingUserMessage(optimisticMessage);
     setMessage("");
@@ -710,6 +773,7 @@ export default function App({
         return;
       }
       generation = selectionGenerationRef.current;
+      setNewEmptyThreadId(null);
 
       const nextState = await apiClient.submitMessage(
         activeThreadId,
@@ -887,6 +951,7 @@ export default function App({
         [submittedClarification.interrupt_id]: submittedClarification,
       }));
     }
+    pollGenerationRef.current += 1;
     setIsResuming(true);
     try {
       const accepted = await apiClient.resumeInterrupt(
@@ -990,7 +1055,10 @@ export default function App({
     selectedThreadIdRef.current = null;
     acceptedInterruptRef.current = null;
     setThreadId(null);
+    setNewEmptyThreadId(null);
     setState(null);
+    handledCostRefreshRef.current = costRefreshSequence;
+    setCostRefreshFailed(false);
     setReplacementModelName("");
     setMessage("");
     setPendingUserMessage(null);
@@ -1065,7 +1133,7 @@ export default function App({
   const selectedModelLabel =
     selectedModel?.label ?? selectedRuntimeSettings.model_name;
   const settingsLocked = Boolean(modelLocked || isBusy);
-  const workflowStatus = activityStatusText(state);
+  const analysisStatus = analysisStatusText(state);
   const embeddingStartupStatus =
     state?.embedding_startup_status ?? runtimeOptions?.embedding_startup_status;
   const activityTitle = isSubmitting
@@ -1082,7 +1150,7 @@ export default function App({
   const activityDetail = isRunInFlight
     ? isCancelling
       ? "Restoring the latest durable checkpoint."
-      : workflowStatus || "Running the workflow and checking for the next result."
+      : analysisStatus ?? "Working on your request."
     : isSubmitting
       ? "Creating or updating the thread, then handing your message to the backend."
       : isResuming
@@ -1188,8 +1256,14 @@ export default function App({
   }
 
   return (
+    <>
+    <Feedback key={String(authenticatedUser?.profile.sub ?? "local-user")}
+      ownerId={String(authenticatedUser?.profile.sub ?? "local-user")}
+      submit={apiClient.submitFeedback} initialName={String(authenticatedUser?.profile.name ?? "")} />
     <AppShell
       headerAction={
+        <div className="header-actions">
+        <div className="header-conversation-actions">
         <button
           className="new-conversation-button"
           disabled={isConversationTransitionBusy}
@@ -1198,6 +1272,24 @@ export default function App({
         >
           New conversation
         </button>
+        <ConversationCost
+          cost={state?.thread_id === threadId ? state.conversation_cost : null}
+          isLoading={isLoadingConversation}
+          isNewConversation={!threadId || newEmptyThreadId === threadId}
+          isUpdating={Boolean(threadId && (state?.run.state === "running" || hasPendingCost || hasPendingTitleCost))}
+          refreshFailed={costRefreshFailed}
+        />
+        </div>
+        {authenticatedUser && onSignOut ? (
+          <>
+            <span>{String(authenticatedUser.profile.email ?? "")}</span>
+            <button disabled={isSigningOut} onClick={() => void signOut()} type="button">
+              {isSigningOut ? "Signing out…" : "Sign out"}
+            </button>
+            {signOutFailed ? <span role="alert">Sign out could not be completed. Try again.</span> : null}
+          </>
+        ) : null}
+        </div>
       }
       sidebar={
         <div className="settings-panel">
@@ -1294,7 +1386,10 @@ export default function App({
                         message={conversationMessage}
                       />
                       {activityRun ? (
-                        <AgentActivityTimeline run={activityRun} />
+                        <AgentActivityTimeline
+                          run={activityRun}
+                          analysisStatus={conversationMessage.id === latestVisibleUserMessage?.id ? analysisStatus : undefined}
+                        />
                       ) : null}
                     </Fragment>
                   );
@@ -1461,6 +1556,7 @@ export default function App({
         </>
       }
     />
+    </>
   );
 }
 

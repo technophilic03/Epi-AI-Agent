@@ -1,3 +1,17 @@
+export interface CognitoPublicConfig {
+  authority: string;
+  client_id: string;
+  logout_endpoint: string;
+  redirect_uri: string;
+  post_logout_redirect_uri: string;
+}
+
+export interface PublicAppConfig {
+  auth_mode: "local" | "cognito";
+  provider_key_required: boolean;
+  cognito: CognitoPublicConfig | null;
+}
+
 export type RunState =
   | "idle"
   | "running"
@@ -38,6 +52,7 @@ export interface ActivityRun {
 }
 
 export interface RunStatus {
+  analysis_phase?: "waiting_for_capacity" | "queued" | "running" | null;
   state: RunState;
   steps: number;
   error: string | null;
@@ -211,9 +226,13 @@ export interface ProvenanceArtifactIdentity {
 export interface DatasetProvenance {
   dataset_id: string;
   dataset_version: number;
-  sql: string;
-  sql_artifact: ProvenanceArtifactIdentity;
-  sql_sha256: string | null;
+  language: "sql" | "python";
+  code: string;
+  code_artifact: ProvenanceArtifactIdentity;
+  code_sha256: string;
+  sql?: string;
+  sql_artifact?: ProvenanceArtifactIdentity;
+  sql_sha256?: string;
 }
 
 export interface CompletedAnalysisResult {
@@ -338,6 +357,9 @@ export interface ReviewArtifactIdentity {
 export interface DatasetPlanReviewView {
   dataset_title: string;
   goal: string;
+  cycles?: string[];
+  warnings?: string[];
+  technical_details?: string;
   concept_groups: ReviewGroup[];
   selected_fields: string[];
   filters: ReviewFilter[];
@@ -355,7 +377,8 @@ export interface DatasetReviewView {
   warnings: DatasetQualityWarning[];
   provenance: {
     plan: { id: string; version: number };
-    sql: { id: string; version: number };
+    sql?: { id: string | null; version: number | null };
+    extraction_code?: { id: string; version: number };
     quality_report: { id: string; version: number };
   };
   feedback_history: Array<Record<string, unknown>>;
@@ -445,6 +468,26 @@ export type ResumeInterruptPayload =
   | { action: "continue" }
   | { action: "answer"; answer: string };
 
+export interface ResumeInterruptAccepted {
+  thread_id: string;
+  interrupt_id: string;
+  run_state: "running";
+}
+
+export interface ConversationCost {
+  currency: "USD";
+  estimated_total_usd: number | null;
+  model_cost_usd: number;
+  embedding_cost_usd: number;
+  search_cost_usd?: number;
+  tracked_calls: number;
+  pending_calls: number;
+  unpriced_calls: number;
+  is_partial: boolean;
+  tracking_started_at: string | null;
+  message: string | null;
+}
+
 export interface ApiThreadState {
   thread_id: string;
   run: RunStatus;
@@ -462,6 +505,7 @@ export interface ApiThreadState {
   output: Record<string, unknown>;
   diagnostics: Record<string, unknown>;
   embedding_startup_status: EmbeddingStartupStatus;
+  conversation_cost?: ConversationCost | null;
 }
 
 export interface ResumeInterruptAccepted {

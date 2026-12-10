@@ -7,6 +7,8 @@ import errno
 import fcntl
 import hashlib
 import json
+import base64
+import io
 import os
 from pathlib import Path
 import re
@@ -39,6 +41,16 @@ _PERSISTENCE_LINEAGE_KEYS = {
     "predecessor_dataset_id",
     "predecessor_dataset_version",
 }
+def execution_lineage_key(lineage):
+    return "extraction_code" if lineage.get("extraction_code_id") else "sql"
+
+
+def persistence_lineage_keys(lineage):
+    prefix = execution_lineage_key(lineage)
+    return {key.replace("sql_", prefix + "_", 1) if key.startswith("sql_") else key
+            for key in _PERSISTENCE_LINEAGE_KEYS}
+
+
 _PERSISTENCE_REPLACEMENT_KEYS = {
     "predecessor_id",
     "predecessor_kind",
@@ -69,6 +81,7 @@ _DATASET_PROVENANCE_KEYS = {
     "join_expansion",
     "name",
     "output_column_sources",
+    "nhanes_mcp",
     "post_sql_warnings",
     "plan_id",
     "plan_version",
@@ -85,6 +98,10 @@ _DATASET_PROVENANCE_KEYS = {
     "source_attachment_ids",
     "source_message_event_id",
     "source_question",
+    "extraction_code_id",
+    "extraction_code_version",
+    "code_sha256",
+    "language",
     "source_tables",
     "study_id",
     "sql",
@@ -382,7 +399,7 @@ def _validate_dataset_persistence_journal(
         set(record) != base_keys
         or record.get("dataset_id") != dataset_id
         or state not in _PERSISTENCE_STATES
-        or set(lineage) != _PERSISTENCE_LINEAGE_KEYS
+        or set(lineage) != persistence_lineage_keys(lineage)
         or not str(lineage.get("study_id") or "").strip()
         or lineage.get("thread_id") != thread_id
         or not re.fullmatch(
@@ -391,7 +408,7 @@ def _validate_dataset_persistence_journal(
         )
         or not re.fullmatch(
             r"[0-9a-f]{64}",
-            str(lineage.get("sql_content_sha256") or ""),
+            str(lineage.get(execution_lineage_key(lineage) + "_content_sha256") or ""),
         )
         or not isinstance(lineage.get("expected_output_aliases"), list)
         or not all(
@@ -1032,6 +1049,19 @@ def load_dataset_artifact(
     *,
     runtime_root: str | Path | ThreadStorageScope | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
+    if artifact.get("format_version") == "analysis-dataset-v1":
+        raise ValueError("Legacy CSV-only analytic capture cannot guarantee data types/null semantics")
+    if artifact.get("format_version") == "analysis-dataset-v2":
+        data = base64.b64decode(artifact["data_base64"], validate=True)
+        typed_data = base64.b64decode(artifact["parquet_base64"], validate=True)
+        if artifact.get("media_type") != "application/vnd.apache.parquet" or hashlib.sha256(data).hexdigest() != artifact.get("sha256") or hashlib.sha256(typed_data).hexdigest() != artifact.get("parquet_sha256"):
+            raise ValueError("Analytic dataset content hash/format mismatch")
+        frame = pd.read_parquet(io.BytesIO(typed_data))
+        if list(frame.columns) != artifact.get("columns") or len(frame) != artifact.get("row_count"):
+            raise ValueError("Analytic dataset column/row declaration mismatch")
+        if {c: str(t) for c, t in frame.dtypes.items()} != artifact.get("column_types") or frame.to_csv(index=False).encode() != data:
+            raise ValueError("Analytic dataset schema/preview mismatch")
+        return frame, {key: value for key, value in artifact.items() if key not in {"data_base64", "parquet_base64"}}
     data_path = _dataset_storage_path(
         artifact,
         path_key="path",

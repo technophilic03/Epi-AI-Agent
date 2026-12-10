@@ -140,6 +140,7 @@ def build_chat_llm(
     api_key: str | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
+    request_attempts: int | None = None,
 ):
     """Build the provider-correct LangChain chat model for a profiled model."""
     profile = profile or model_runtime_profile(model_name)
@@ -152,6 +153,7 @@ def build_chat_llm(
         from utils.bedrock import build_bedrock_chat
         return build_bedrock_chat(
             profile, resolved_key, temperature=temperature, top_p=top_p,
+            **({"request_attempts": request_attempts} if request_attempts is not None else {}),
         )
     if profile.provider == PROVIDER_ANTHROPIC:
         return _build_anthropic_chat_llm(profile, resolved_key)

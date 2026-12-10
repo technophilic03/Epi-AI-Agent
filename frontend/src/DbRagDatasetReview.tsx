@@ -6,6 +6,7 @@ import type {
   DatasetPreview,
   DatasetProvenance,
   DatasetSchemaResponse,
+  ProvenanceArtifactIdentity,
   ResumeInterruptPayload,
 } from "./types";
 
@@ -43,6 +44,104 @@ function display(value: unknown): string {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
+function checkpointCodeReference(
+  provenance: DatasetReviewInterrupt["view"]["provenance"],
+): ProvenanceArtifactIdentity | "legacy-sql" | null {
+  const sql = provenance.sql;
+  const python = provenance.extraction_code;
+  if ("sql" in provenance && "extraction_code" in provenance) return null;
+  if (!("sql" in provenance) && !("extraction_code" in provenance)) return "legacy-sql";
+  if (sql?.id === null && sql.version === null) return "legacy-sql";
+  const ref = python ?? sql;
+  if (
+    typeof ref?.id !== "string" || !ref.id || ref.id !== ref.id.trim()
+    || typeof ref.version !== "number" || !Number.isSafeInteger(ref.version) || ref.version < 1
+  ) return null;
+  return { kind: python ? "extraction_code" : "validated_sql", id: ref.id, version: ref.version };
+}
+
+function DatasetReviewCode({
+  apiClient,
+  datasetId,
+  datasetVersion,
+  codeReference,
+  threadId,
+}: {
+  apiClient: DatasetApiClient;
+  datasetId: string;
+  datasetVersion: number;
+  codeReference: ProvenanceArtifactIdentity | "legacy-sql";
+  threadId: string;
+}) {
+  const legacy = codeReference === "legacy-sql";
+  const expectedId = legacy ? `legacy-${datasetId}` : codeReference.id;
+  const expectedKind = legacy ? "validated_sql" : codeReference.kind;
+  const expectedVersion = legacy ? 1 : codeReference.version;
+  const [provenance, setProvenance] = useState<DatasetProvenance | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setProvenance(null);
+    setCopiedCode(null);
+
+    async function loadCode() {
+      try {
+        const result = await apiClient.getDatasetProvenance(threadId, datasetId);
+        if (
+          !cancelled
+          && result.dataset_id === datasetId
+          && result.dataset_version === datasetVersion
+          && result.language === (expectedKind === "validated_sql" ? "sql" : "python")
+          && result.code_artifact?.id === expectedId
+          && result.code_artifact.version === expectedVersion
+          && result.code_artifact.kind === expectedKind
+        ) {
+          setProvenance(result);
+        }
+      } catch {
+        // Older datasets may have no provenance.
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    void loadCode();
+    return () => { cancelled = true; };
+  }, [apiClient, datasetId, datasetVersion, expectedId, expectedKind, expectedVersion, threadId]);
+
+  async function copyCode(code: string) {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(code);
+    } catch {
+      setCopiedCode(null);
+    }
+  }
+
+  if (!provenance && legacy) return null;
+  return (
+    <details className="db-rag-dataset-review-section">
+      <summary>Code used</summary>
+      {provenance ? (
+        <CodeBlock
+          actions={
+            <button type="button" onClick={() => void copyCode(provenance.code)}>
+              {copiedCode === provenance.code ? "Copied" : "Copy code"}
+            </button>
+          }
+          code={provenance.code}
+          language={provenance.language}
+        />
+      ) : (
+        <p role="status">{loading ? "Loading code…" : "Code is unavailable."}</p>
+      )}
+    </details>
+  );
+}
+
 export default function DbRagDatasetReview({
   apiClient,
   disabled = false,
@@ -52,11 +151,11 @@ export default function DbRagDatasetReview({
 }: Props) {
   const datasetId = interrupt.artifact.id;
   const view = interrupt.view;
+  const codeReference = checkpointCodeReference(view.provenance);
   const [feedback, setFeedback] = useState("");
   const [feedbackError, setFeedbackError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [preview, setPreview] = useState<DatasetPreview | null>(null);
-  const [provenance, setProvenance] = useState<DatasetProvenance | null>(null);
   const [schema, setSchema] = useState<DatasetSchemaResponse | null>(null);
 
   useEffect(() => {
@@ -64,7 +163,6 @@ export default function DbRagDatasetReview({
     let cancelled = false;
     setLoadError("");
     setPreview(null);
-    setProvenance(null);
     setSchema(null);
     apiClient
       .getDatasetPreview(threadId, datasetId, 100)
@@ -94,12 +192,6 @@ export default function DbRagDatasetReview({
           );
         }
       });
-    apiClient
-      .getDatasetProvenance(threadId, datasetId)
-      .then((value) => {
-        if (!cancelled) setProvenance(value);
-      })
-      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -212,11 +304,15 @@ export default function DbRagDatasetReview({
         </details>
       ) : null}
 
-      {provenance?.sql ? (
-        <details className="db-rag-dataset-review-section">
-          <summary>SQL used</summary>
-          <CodeBlock code={provenance.sql} label="SQL used" language="sql" />
-        </details>
+      {threadId && codeReference ? (
+        <DatasetReviewCode
+          key={JSON.stringify([threadId, datasetId, interrupt.artifact.version, codeReference])}
+          apiClient={apiClient}
+          datasetId={datasetId}
+          datasetVersion={interrupt.artifact.version}
+          codeReference={codeReference}
+          threadId={threadId}
+        />
       ) : null}
 
       <label className="db-rag-dataset-review-feedback">

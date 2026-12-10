@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from epi_agent.metadata_evidence import uses_assessed_clarification
 from utils.artifact_publication import is_published_artifact
 from utils.dataset_artifacts import dataset_artifact_description
 from utils.message_window import compact_messages
@@ -166,47 +167,52 @@ def _message_kwargs_for_event(event: dict) -> dict:
     return additional_kwargs
 
 
-def _clarifications_by_turn_hash(events: list[dict]) -> dict[str, list[dict]]:
-    traces: dict[str, list[dict]] = {}
-    for event in events:
-        if event.get("type") != "clarification_exchange":
-            continue
-        user_turn_hash = event.get("user_turn_hash")
-        if not isinstance(user_turn_hash, str) or not user_turn_hash.strip():
-            continue
-        fields = {
-            field: event.get(field)
-            for field in ("interrupt_id", "question", "reason", "answer")
-        }
-        if not all(isinstance(value, str) for value in fields.values()):
-            continue
-        traces.setdefault(user_turn_hash, []).append(fields)
-    return traces
-
-
-def _final_assistant_event_ids(events: list[dict]) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for event in events:
-        if event.get("type") != "assistant":
-            continue
-        user_turn_hash = event.get("user_turn_hash")
-        event_id = event.get("event_id")
-        if isinstance(user_turn_hash, str) and user_turn_hash and isinstance(event_id, str):
-            result[user_turn_hash] = event_id
-    return result
+def _clarifications_by_carrier(events: list[dict], attachments: dict) -> dict[int, list[dict]]:
+    # Walk backwards so each exchange can see the last displayable response
+    # after it, up to the next actual user event (turn hashes can be reused).
+    last_response: dict[str, int] = {}
+    next_carrier = len(events)
+    traces: dict[int, list[dict]] = {}
+    for index in reversed(range(len(events))):
+        event = events[index]
+        kind = event.get("type")
+        turn = event.get("user_turn_hash")
+        has_turn = isinstance(turn, str) and bool(turn.strip())
+        if kind == "user":
+            last_response.clear()
+        elif kind == "assistant" and has_turn and event.get("status") != "commentary":
+            text = str(event.get("text") or "").strip()
+            event_id = event.get("event_id")
+            if text or (isinstance(event_id, str) and event_id in attachments):
+                last_response.setdefault(turn, index)
+        elif kind == "clarification_exchange":
+            trace = {key: event.get(key) for key in ("interrupt_id", "question", "reason", "answer")}
+            if not all(isinstance(value, str) for value in trace.values()):
+                continue
+            if not all(trace[key].strip() for key in ("interrupt_id", "question", "answer")):
+                continue
+            carrier = last_response.get(turn, index) if has_turn else index
+            # Moving this exchange past the next exchange's carrier would
+            # reverse the order of the user's answers.
+            if carrier > next_carrier:
+                carrier = index
+            traces.setdefault(carrier, []).append(trace)
+            next_carrier = carrier
+    return {index: list(reversed(exchanges)) for index, exchanges in traces.items()}
 
 
 def build_display_history(state: dict) -> list:
     events = _conversation_events(state)
     if not events:
-        return compact_messages(list(state.get("messages", [])))
+        artifacts = state.get("artifacts") or {}
+        return [message for message in compact_messages(list(state.get("messages", [])))
+                if not (isinstance(message, AIMessage) and uses_assessed_clarification(message.tool_calls, artifacts))]
 
     attachments = _attachments_by_parent_event_id(state, events)
-    clarifications = _clarifications_by_turn_hash(events)
-    final_assistant_event_ids = _final_assistant_event_ids(events)
+    clarifications = _clarifications_by_carrier(events, attachments)
     display_messages: list = []
     assistant_text_by_turn_hash: dict[str, str] = {}
-    for event in events:
+    for index, event in enumerate(events):
         event_type = event.get("type")
         text = str(event.get("text") or "").strip()
         if event_type == "user":
@@ -235,7 +241,11 @@ def build_display_history(state: dict) -> list:
                     )
                 )
             continue
-        if event_type not in {"assistant", "clarification"}:
+        if event_type == "clarification_exchange":
+            if index not in clarifications:
+                continue
+            text = ""
+        elif event_type not in {"assistant", "clarification"}:
             continue
         user_turn_hash = event.get("user_turn_hash")
         if (
@@ -249,16 +259,12 @@ def build_display_history(state: dict) -> list:
             continue
         additional_kwargs = _message_kwargs_for_event(event)
         event_id = event.get("event_id")
-        if (
-            event_type == "assistant"
-            and isinstance(user_turn_hash, str)
-            and event_id == final_assistant_event_ids.get(user_turn_hash)
-            and user_turn_hash in clarifications
-        ):
-            additional_kwargs["clarifications"] = clarifications[user_turn_hash]
-        if isinstance(event_id, str) and event_id in attachments:
+        if event_type != "clarification_exchange" and isinstance(event_id, str) and event_id in attachments:
             additional_kwargs["attachments"] = attachments[event_id]
-        if not text and not additional_kwargs.get("attachments"):
+        if index in clarifications:
+            additional_kwargs["clarifications"] = clarifications[index]
+            event_id = event_id or f"clarification-carrier-{index}"
+        if not text and not additional_kwargs.get("attachments") and index not in clarifications:
             continue
         display_messages.append(
             AIMessage(

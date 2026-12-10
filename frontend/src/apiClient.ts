@@ -15,6 +15,9 @@ import type {
 } from "./types";
 
 type FetchImpl = typeof fetch;
+import type { FeedbackPayload, FeedbackResult } from "./Feedback";
+
+export const LOCAL_SESSION_ID = "00000000-0000-4000-8000-000000000001";
 
 interface CreateThreadResponse {
   thread_id: string;
@@ -23,6 +26,8 @@ interface CreateThreadResponse {
 export interface CreateApiClientOptions {
   apiBase?: string;
   fetchImpl?: FetchImpl;
+  getAccessToken?: () => Promise<string | null>;
+  sessionId?: string;
 }
 
 export class ApiError extends Error {
@@ -446,13 +451,43 @@ async function fetchThreadExportBlob(
 export function createApiClient({
   apiBase = "",
   fetchImpl = fetch,
+  getAccessToken,
+  sessionId,
 }: CreateApiClientOptions = {}) {
-  const localFetch: FetchImpl = (input, init = {}) => {
+  async function localFetch(input: RequestInfo | URL, init: RequestInit = {}, capturedToken?: string) {
     const headers = new Headers(init.headers);
+    if (sessionId) headers.set("X-Epi-Session-Id", sessionId);
+    if (getAccessToken) {
+      const token = capturedToken ?? await getAccessToken();
+      if (!token) throw new Error("Sign in again to continue.");
+      headers.set("Authorization", `Bearer ${token}`);
+    }
     return fetchImpl(input, { ...init, headers });
-  };
+  }
 
   return {
+    async submitFeedback(payload: FeedbackPayload): Promise<FeedbackResult> {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20000);
+      try {
+        return await parseJsonResponse<FeedbackResult>(await localFetch(apiUrl(apiBase, "/api/feedback"),
+          { ...jsonPostInit(payload), signal: controller.signal }));
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    async releaseSession(capturedToken?: string) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await localFetch(apiUrl(apiBase, "/api/session"), {
+          method: "DELETE", signal: controller.signal, keepalive: true,
+        }, capturedToken);
+        if (!response.ok) throw new ApiError(response.status, await responseDetail(response));
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
     createThread(modelName?: string) {
       return createThread(localFetch, apiBase, modelName);
     },

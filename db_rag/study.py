@@ -55,11 +55,24 @@ class DuckDbStudyDataSource:
         return self._relationship_inventory
 
 
-def build_study_bundle(package: InstalledStudy) -> StudyBundle:
+def build_study_bundle(
+    package: InstalledStudy, *, data_enabled: bool = True
+) -> StudyBundle:
     manifest = package.manifest
-    paths = resolve_db_rag_runtime_paths(package.package_root, manifest)
-    catalog_data = load_full_schema_catalog(paths.catalog_path)
-    relationship_spec = parse_catalog_relationships(catalog_data)
+    paths = None
+    catalog = None
+    data_sources = {}
+    source_id = ""
+    if data_enabled:
+        source_id = manifest.database.source_id
+        paths = resolve_db_rag_runtime_paths(package.package_root, manifest)
+        catalog_data = load_full_schema_catalog(paths.catalog_path)
+        relationship_spec = parse_catalog_relationships(catalog_data)
+        catalog = SchemaCatalog(catalog_data, default_source_id=source_id)
+        data_sources[source_id] = DuckDbStudyDataSource(
+            paths.duckdb_path,
+            relationship_spec=relationship_spec,
+        )
     knowledge = (
         LocalPublicationKnowledge.from_root(
             package.package_root / manifest.knowledge.root
@@ -85,20 +98,12 @@ def build_study_bundle(package: InstalledStudy) -> StudyBundle:
         study_id=manifest.study_id,
         label=manifest.label,
         knowledge=knowledge,
-        catalog=SchemaCatalog(
-            catalog_data,
-            default_source_id=manifest.database.source_id,
-        ),
-        data_sources={
-            manifest.database.source_id: DuckDbStudyDataSource(
-                paths.duckdb_path,
-                relationship_spec=relationship_spec,
-            )
-        },
+        catalog=catalog,
+        data_sources=data_sources,
         study_design=study_design,
         package_version=manifest.package_version,
         description=manifest.description,
-        source_id=manifest.database.source_id,
+        source_id=source_id,
         db_rag_paths=paths,
         study_overview=study_overview,
     )

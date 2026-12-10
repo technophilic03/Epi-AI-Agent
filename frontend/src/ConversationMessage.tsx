@@ -197,7 +197,7 @@ function renderLiteralDollarText(text: string, keyPrefix: string): ReactNode[] {
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((segment, index) => {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\))/g).map((segment, index) => {
     if (segment.startsWith("`") && segment.endsWith("`") && segment.length > 1) {
       return (
         <code className="inline-code" key={index}>
@@ -216,7 +216,54 @@ function renderInlineMarkdown(text: string): ReactNode[] {
         </strong>
       );
     }
-    return renderLiteralDollarText(segment, `text-${index}`);
+    const link = segment.match(/^\[([^\]\n]+)\]\((.+)\)$/);
+    if (link) {
+      try {
+        const url = new URL(link[2]);
+        if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) {
+          return (
+            <a href={url.href} target="_blank" rel="noopener noreferrer" key={index}>
+              {renderLiteralDollarText(link[1], `link-${index}`)}
+            </a>
+          );
+        }
+      } catch {
+        // Unsupported URLs remain literal text, never executable markup.
+      }
+    }
+    // Preserve unsupported Markdown links as literal text. Plain source URLs
+    // in ordinary prose are linked separately from code and Markdown tokens.
+    if (link) return renderLiteralDollarText(segment, `text-${index}`);
+    return segment.split(/(https?:\/\/[^\s<>"'`]+)/g).map((piece, part) => {
+      const key = `url-${index}-${part}`;
+      if (!/^https?:\/\//.test(piece)) return renderLiteralDollarText(piece, key);
+      const balance: Record<string, number> = { ")": 0, "]": 0, "}": 0 };
+      const closingFor: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+      for (const character of piece) {
+        if (balance[character] !== undefined) balance[character] += 1;
+        else if (closingFor[character]) balance[closingFor[character]] -= 1;
+      }
+      let end = piece.length;
+      while (end > 0) {
+        const tail = piece[end - 1];
+        if (/[.,;:!?]/.test(tail)) end -= 1;
+        else if (balance[tail] > 0) { balance[tail] -= 1; end -= 1; }
+        else break;
+      }
+      const target = piece.slice(0, end);
+      try {
+        const url = new URL(target);
+        if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) {
+          return [
+            <a href={url.href} target="_blank" rel="noopener noreferrer" key={key}>{target}</a>,
+            ...renderLiteralDollarText(piece.slice(target.length), `${key}-suffix`),
+          ];
+        }
+      } catch {
+        // Malformed URLs remain text.
+      }
+      return renderLiteralDollarText(piece, key);
+    });
   });
 }
 
@@ -439,7 +486,13 @@ export default function ConversationMessage({
             Cancelled
           </span>
         ) : null}
-        <div className="message-body" ref={messageBodyRef}>
+        <div
+          aria-label={`${message.role} message content`}
+          className="message-body"
+          ref={messageBodyRef}
+          role="group"
+          tabIndex={0}
+        >
           {parts.map((part, index) => {
             if (part.type === "code") {
               return (

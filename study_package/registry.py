@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Set
 import json
 import os
 from pathlib import Path
@@ -81,14 +82,17 @@ def write_registry(studies_root: Path, registry: StudyRegistryFile) -> Path:
     return path
 
 
-def load_active_installations(studies_root: Path) -> tuple[InstalledStudy, ...]:
+def load_active_installations(
+    studies_root: Path, *, metadata_only_study_ids: Set[str] = frozenset()
+) -> tuple[InstalledStudy, ...]:
     from .installer import load_installed_study
 
     registry = load_registry(studies_root)
     active_installations: list[InstalledStudy] = []
     for study_id, package_version in sorted(registry.active.items()):
         installed = load_installed_study(
-            package_root(studies_root, study_id, package_version)
+            package_root(studies_root, study_id, package_version),
+            data_enabled=study_id not in metadata_only_study_ids,
         )
         if (installed.study_id, installed.package_version) != (
             study_id,
@@ -102,11 +106,18 @@ def load_active_installations(studies_root: Path) -> tuple[InstalledStudy, ...]:
     return tuple(active_installations)
 
 
-def discover_studies(studies_root: Path):
+def discover_studies(
+    studies_root: Path, *, metadata_only_study_ids: Set[str] = frozenset()
+):
     from db_rag.study import build_study_bundle
     from epi_agent.studies import StudyRegistry
 
+    installations = load_active_installations(
+        studies_root, metadata_only_study_ids=metadata_only_study_ids
+    )
     return StudyRegistry(
-        build_study_bundle(installed)
-        for installed in load_active_installations(studies_root)
+        build_study_bundle(
+            installed, data_enabled=installed.study_id not in metadata_only_study_ids
+        )
+        for installed in installations
     )

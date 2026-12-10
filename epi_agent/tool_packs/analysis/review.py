@@ -24,6 +24,10 @@ from epi_agent.protocol import (
     ToolTerminalControl,
 )
 from epi_agent.registry import ToolRegistry
+from epi_agent.runtimes.python.models import (
+    PythonExecutionProvenance,
+    PythonRuntimeManifest,
+)
 from utils.dataset_artifacts import is_selectable_dataset_artifact
 from utils.review_interrupts import validate_bounded_review_view
 
@@ -72,6 +76,14 @@ _RUNTIME_KEYS = {
     "packages",
     "security_boundary",
     "version",
+}
+_ENVIRONMENT_KEYS = {
+    "language", "version", "packages", "execution_mode", "security_boundary",
+}
+_EXECUTION_KEYS = {
+    "owner_storage_key", "thread_id", "job_id", "selected_dataset_id",
+    "code_sha256", "worker_image_digest", "base_image_digest",
+    "queued_at", "started_at", "finished_at", "terminal_status",
 }
 
 
@@ -146,13 +158,37 @@ def _bounded_specification(run: AnalysisRun) -> dict[str, Any]:
 
 
 def _bounded_runtime(run: AnalysisRun) -> dict[str, Any]:
-    return _bounded_mapping(
-        {
-            key: deepcopy(value)
-            for key, value in run.runtime.items()
-            if key in _RUNTIME_KEYS
-        }
-    )
+    runtime = {
+        key: deepcopy(value)
+        for key, value in run.runtime.items()
+        if key in _RUNTIME_KEYS
+    }
+    # Keep legacy flat runtimes while explicitly projecting hosted metadata.
+    # Model validation prevents arbitrary objects hiding inside allowed fields;
+    # explicit keys also keep future model additions out of the public view.
+    for section, keys, model in (
+        ("environment", _ENVIRONMENT_KEYS, PythonRuntimeManifest),
+        ("execution", _EXECUTION_KEYS, PythonExecutionProvenance),
+    ):
+        source = run.runtime.get(section)
+        if not isinstance(source, dict):
+            continue
+        projected = {key: value for key, value in source.items() if key in keys}
+        packages = projected.get("packages")
+        if isinstance(packages, list):
+            projected["packages"] = [
+                {key: value for key, value in package.items() if key in {"name", "version"}}
+                if isinstance(package, dict) else package
+                for package in packages[:_MAX_COLLECTION_ITEMS]
+            ]
+        try:
+            # JSON validation accepts persisted ISO timestamps while retaining
+            # the runtime models' strict scalar types and provenance formats.
+            validated = model.model_validate_json(json.dumps(projected))
+        except ValidationError:
+            continue
+        runtime[section] = validated.model_dump(mode="json", exclude_unset=True)
+    return _bounded_mapping(runtime)
 
 
 def _review_payload(
@@ -329,6 +365,7 @@ def _transition(
 class AnalysisResultReviewTool:
     spec = ToolSpec(
         name="analysis-request_result_review",
+        evidence_capabilities=("review",),
         description=(
             "Request final human review of one exact pending "
             "EpiAgent analysis result. Call this tool alone."

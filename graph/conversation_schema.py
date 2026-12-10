@@ -190,18 +190,22 @@ class ReviewRequestEvent(ConversationEventBase):
     artifact_id: str | None
 
 
-class ReviewDecisionEventInput(ConversationEventInputBase):
-    type: Literal["review_decision"]
+class ReviewDecisionEvidence(TypedDict, total=False):
+    dataset_revision: JsonObject
+
+
+class ReviewDecisionFields(ReviewDecisionEvidence):
     review_kind: str
     decision: str
     text: str
 
 
-class ReviewDecisionEvent(ConversationEventBase):
+class ReviewDecisionEventInput(ConversationEventInputBase, ReviewDecisionFields):
     type: Literal["review_decision"]
-    review_kind: str
-    decision: str
-    text: str
+
+
+class ReviewDecisionEvent(ConversationEventBase, ReviewDecisionFields):
+    type: Literal["review_decision"]
 
 
 class ErrorEventInput(ConversationEventInputBase):

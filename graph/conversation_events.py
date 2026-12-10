@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 from pathlib import Path
+from typing import Unpack
 from uuid import uuid4
 
 from .conversation_schema import (
@@ -13,6 +14,7 @@ from .conversation_schema import (
     ConversationMeta,
     JsonObject,
     JsonValue,
+    ReviewDecisionEvidence,
 )
 from .state import MetaKeys
 
@@ -148,7 +150,10 @@ def build_review_decision_event(
     review_kind: str,
     decision: str,
     text: str,
+    **evidence: Unpack[ReviewDecisionEvidence],
 ) -> JsonObject:
+    if evidence.keys() - {"dataset_revision"}:
+        raise TypeError("Unknown review decision evidence field")
     return _build_event(
         actor=actor,
         actor_role="review",
@@ -157,6 +162,7 @@ def build_review_decision_event(
         review_kind=review_kind,
         decision=decision,
         text=text,
+        **evidence,
     )
 
 
@@ -416,6 +422,16 @@ def _validate_event_shape(event: JsonObject, *, persisted: bool) -> None:
         _expect_string(event, "review_kind", label=label)
         _expect_string(event, "decision", label=label)
         _expect_string(event, "text", label=label)
+        if "dataset_revision" in event:
+            identity = event["dataset_revision"]
+            if event["review_kind"] != "dataset" or event["decision"] != "revise" or not isinstance(identity, dict):
+                raise ValueError("dataset_revision belongs to a dataset revision decision")
+            if len(identity) != 6:
+                raise ValueError("dataset_revision requires exactly three pairs of IDs and versions")
+            for name in ("feedback", "dataset", "plan"):
+                key, version = identity.get(f"{name}_id"), identity.get(f"{name}_version")
+                if not isinstance(key, str) or not key.strip() or type(version) is not int or version < 1:
+                    raise ValueError(f"dataset_revision requires the exact {name} ID and version")
     elif event_type == "error":
         _expect_string(event, "text", label=label)
         if not isinstance(event["error"], dict):

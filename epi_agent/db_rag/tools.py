@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from db_rag.filter_references import (
+    FieldReference,
     FilterReferenceResolutionError,
     resolve_filter_references,
 )
@@ -36,14 +37,20 @@ from db_rag.service.sql_service import (
     validate_extraction_sql,
 )
 from utils.run_cancellation import cancellation_point
+from utils.user_storage import owner_storage_key
 
 from epi_agent.artifacts import (
     DatasetPlan,
     PlanField,
+    StoredArtifact,
     dataset_plan_from_artifact,
+    matches_artifact_identity,
+    python_review_evidence_matches,
 )
 from epi_agent.db_rag import persistence as db_rag_persistence
 from epi_agent.db_rag.metadata import metadata_tool_result
+from epi_agent.dataset_requirements import AssessRequirementsArguments, assess_requirements
+from epi_agent.metadata_evidence import METADATA_KINDS, record_local_page
 from epi_agent.dataset_reuse import dataset_storage_content
 from epi_agent.db_rag.references import FieldRef, TableRef
 from epi_agent.db_rag.quality import inspect_dataset as inspect_dataset_artifact
@@ -51,6 +58,7 @@ from epi_agent.db_rag.reviews import (
     RequestDatasetPlanReviewTool,
     RequestDatasetReviewTool,
 )
+from epi_agent.plan_revisions import follow_up_revision_request, current_dataset_review_feedback
 from epi_agent.protocol import (
     AgentTool,
     ArtifactRef,
@@ -62,9 +70,11 @@ from epi_agent.protocol import (
     require_context_study,
 )
 from epi_agent.registry import ToolRegistry
+from epi_agent.nhanes_mcp.provider import BlackSwanSource, source_for as nhanes_source_for, source_for_plan
 from epi_agent.studies import StudySourceUnavailableError
 from utils.dataset_artifacts import (
     cleanup_dataset_staging,
+    execution_lineage_key,
     dataset_attempt_family_ids,
     dataset_persistence_lock,
     generated_dataset_artifact_paths,
@@ -262,6 +272,7 @@ def _save_observation(
     producer: str,
     summary: str,
     study_id: str,
+    source_id: str | None = None,
 ) -> ArtifactRef:
     return _store(context).save_artifact(
         kind=kind,
@@ -270,6 +281,10 @@ def _save_observation(
             "study_id": study_id,
             "thread_id": context.thread_id,
             "producer": producer,
+            **({"source_id": source_id} if source_id else {}),
+            **({"owner_key": owner_storage_key(context.thread_storage.owner_user_id)}
+               if kind.startswith("nhanes_") and context.thread_storage else {}),
+            **({"package_version": context.studies.require(study_id).package_version} if kind in METADATA_KINDS else {}),
         },
         summary=summary,
     )
@@ -850,12 +865,13 @@ def _render_quality(content: dict[str, Any]) -> dict[str, Any]:
     rendered: dict[str, Any] = {
         "dataset_id": _bounded_text(content.get("dataset_id"), limit=200),
         "plan_id": _bounded_text(content.get("plan_id"), limit=200),
-        "sql_id": _bounded_text(content.get("sql_id"), limit=200),
+        **{key: _bounded_text(content[key], limit=200) for key in ("sql_id", "extraction_code_id") if content.get(key)},
     }
     for key in (
         "dataset_version",
         "plan_version",
         "sql_version",
+        "extraction_code_version",
         "row_count",
         "column_count",
         "duplicate_grain_rows",
@@ -965,7 +981,7 @@ def _dataset_lineage(content: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(provenance, dict):
         return {}
     lineage: dict[str, Any] = {}
-    for prefix in ("plan", "selection", "sql"):
+    for prefix in ("plan", "selection", "sql", "extraction_code"):
         artifact_id = provenance.get(f"{prefix}_id")
         version = provenance.get(f"{prefix}_version")
         if isinstance(artifact_id, str) and isinstance(version, int):
@@ -1156,12 +1172,19 @@ def _open_artifact(arguments: dict[str, Any], context: ToolContext) -> ToolResul
         ) from error
     reference = ArtifactRef(id=artifact.id, kind=artifact.kind, version=artifact.version)
     if artifact.kind in {"catalog_search", "table_profile"}:
-        return metadata_tool_result(
+        result = metadata_tool_result(
             safe_content,
             reference,
             offset=arguments["offset"],
             text_offset=arguments["text_offset"],
         )
+        # Historical metadata can still be opened when its package identity is unknown.
+        if "package_version" not in artifact.provenance:
+            return record_local_page(context, result, artifact.provenance.get("study_id"))
+        study = require_context_study(context, artifact.provenance.get("study_id"))
+        if artifact.provenance["package_version"] != study.package_version:
+            raise ToolExecutionError("METADATA_STALE", "Inspect the current study package.", recoverable=True)
+        return record_local_page(context, result, study.study_id)
     if arguments["offset"] or arguments["text_offset"]:
         raise ToolExecutionError(
             "ARTIFACT_PAGINATION_UNSUPPORTED",
@@ -1189,6 +1212,9 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
     limit = min(int(arguments["limit"]), _MAX_SEARCH_HITS)
     queries = list(arguments["queries"])
     study = require_context_study(context, arguments["study_id"])
+    if nhanes_source_for(study):
+        from epi_agent.nhanes_mcp.workflow import search
+        return search(arguments, context)
     search_many = getattr(study.catalog, "search_many", None)
     search_many_with_status = getattr(
         study.catalog,
@@ -1326,7 +1352,7 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
         ),
         study_id=study.study_id,
     )
-    return metadata_tool_result(_render_catalog_search(content), reference)
+    return record_local_page(context, metadata_tool_result(_render_catalog_search(content), reference), study.study_id)
 
 
 def _inspect_table(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
@@ -1334,6 +1360,9 @@ def _inspect_table(arguments: dict[str, Any], context: ToolContext) -> ToolResul
         context,
         arguments["table_ref"],
     )
+    if isinstance(_source, BlackSwanSource):
+        from epi_agent.nhanes_mcp.workflow import codebooks
+        return codebooks({"study_id": study.study_id, "tables": [table_ref.table], "offset": arguments["offset"]}, context)
     inspect_table = getattr(study.catalog, "inspect_table", None)
     if not callable(inspect_table):
         raise ToolExecutionError(
@@ -1393,7 +1422,7 @@ def _inspect_table(arguments: dict[str, Any], context: ToolContext) -> ToolResul
         summary=f"Bounded schema profile for {table_ref.table}",
         study_id=study.study_id,
     )
-    return metadata_tool_result(_render_table_profile(content), reference)
+    return record_local_page(context, metadata_tool_result(_render_table_profile(content), reference), study.study_id)
 
 
 def _find_join_paths(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
@@ -1574,6 +1603,49 @@ def _require_plan_study(context: ToolContext, plan: DatasetPlan) -> Any:
         ) from error
 
 
+def _current_nhanes_plan_feedback(context: ToolContext, study: Any) -> StoredArtifact | None:
+    try:
+        feedback = current_dataset_review_feedback(context, strict_unknown_review=nhanes_source_for(study) is not None)
+        if feedback and feedback.content.get("extraction_code_id") and feedback.provenance["study_id"] == study.study_id:
+            return feedback
+        return None
+    except (KeyError, TypeError, ValueError) as error:
+        raise ToolExecutionError(
+            "PLAN_REVISION_REVIEW_INVALID",
+            "The active dataset-review revision could not be verified. Reopen the exact pending dataset review.",
+            recoverable=True,
+        ) from error
+
+
+def _nhanes_draft_follows_review(
+    store: ArtifactStore, draft: StoredArtifact, feedback: StoredArtifact,
+) -> bool:
+    approved = {"id": feedback.content["plan_id"], "version": feedback.content["plan_version"], "kind": "dataset_plan"}
+    study_id, thread_id = feedback.provenance["study_id"], feedback.provenance["thread_id"]
+    ref = ArtifactRef(id=draft.id, kind="dataset_plan", version=draft.version)
+    status = "draft"
+    while ref.version > approved["version"]:
+        try:
+            plan = store.require_nhanes_reference(ref)
+        except (KeyError, TypeError, ValueError):
+            return False
+        provenance = plan.provenance
+        linked_feedback = provenance.get("nhanes_revision_feedback")
+        if (plan.status != status or provenance.get("study_id") != study_id or provenance.get("thread_id") != thread_id
+                or not matches_artifact_identity(linked_feedback, feedback.id, feedback.version)):
+            return False
+        if "revision_of" in provenance:
+            revision = provenance["revision_of"]
+            return (ref.version == approved["version"] + 1 and "supersedes" not in provenance
+                    and revision == approved and type(revision["version"]) is int)
+        prior_id = provenance.get("supersedes")
+        if not isinstance(prior_id, str) or not prior_id.strip():
+            return False
+        ref = ArtifactRef(id=prior_id, kind="dataset_plan", version=ref.version - 1)
+        status = "superseded"
+    return False
+
+
 def _save_dataset_plan(
     arguments: dict[str, Any],
     context: ToolContext,
@@ -1581,6 +1653,19 @@ def _save_dataset_plan(
     plan = DatasetPlan.model_validate(arguments["plan"])
     study = _require_plan_study(context, plan)
     source_ids = set(study.data_sources)
+    nhanes_source = source_for_plan(study, plan)
+    scoped_feedback = _current_nhanes_plan_feedback(context, study)
+    if scoped_feedback and not nhanes_source:
+        raise ToolExecutionError(
+            "NHANES_PLAN_UNSUPPORTED",
+            "A revision of this reviewed Python dataset requires fields from its NHANES source.",
+            recoverable=True,
+        )
+    if (plan.cycle_mappings or plan.pool_derivations) and not nhanes_source:
+        raise ToolExecutionError("NHANES_PLAN_UNSUPPORTED", "Cycle mappings require a Black Swan multi-cycle study.", recoverable=True)
+    if nhanes_source:
+        from epi_agent.nhanes_mcp.workflow import validate_plan
+        plan = validate_plan(plan, context, nhanes_source)
     for source, table, column in _plan_reference_keys(plan):
         if source not in source_ids:
             raise ToolExecutionError(
@@ -1597,7 +1682,7 @@ def _save_dataset_plan(
                     "column": column,
                 },
             )
-        if not _catalog_field_exists_for_study(study, table, column):
+        if not nhanes_source and not _catalog_field_exists_for_study(study, table, column):
             raise ToolExecutionError(
                 "PLAN_FIELD_UNAVAILABLE",
                 f"Plan field is unavailable: {source}.{table}.{column}",
@@ -1617,6 +1702,14 @@ def _save_dataset_plan(
             "prior_id and prior_version must be provided together.",
             recoverable=True,
         )
+    store = _store(context)
+    provenance = {
+        "study_id": study.study_id,
+        "thread_id": context.thread_id,
+        "producer": "dbrag-save_dataset_plan",
+    }
+    reference = None
+    prior = None
     if prior_id is not None and prior_version is not None:
         prior = _require_artifact(
             context,
@@ -1624,16 +1717,31 @@ def _save_dataset_plan(
             version=prior_version,
             kind="dataset_plan",
         )
-        revision_authorized = any(
-            feedback.status == "active"
-            and feedback.content.get("action") == "revise"
-            and feedback.content.get("plan_id") == prior_id
-            and feedback.content.get("plan_version") == prior_version
-            for feedback in _store(context).list_artifacts(
-                kind="dataset_review_feedback"
-            )
+    scoped_predecessor = None
+    if scoped_feedback is not None:
+        details = scoped_feedback.content
+        scoped_predecessor = (details["plan_id"], details["plan_version"])
+        if (prior_id, prior_version) != scoped_predecessor:
+            if not (prior and prior.id == prior_id and _nhanes_draft_follows_review(store, prior, scoped_feedback)):
+                raise ToolExecutionError(
+                    "PLAN_REVISION_PREDECESSOR_REQUIRED",
+                    "Save the revised plan with the exact prior_id and prior_version from dataset review.",
+                    recoverable=True,
+                    details={"prior_id": scoped_predecessor[0], "prior_version": scoped_predecessor[1]},
+                )
+    if prior is not None and prior.status == "approved":
+        predecessor_in_thread = (
+            prior.id == prior_id
+            and prior.provenance.get("thread_id", context.thread_id) == context.thread_id
         )
-        if prior.status == "approved" and not revision_authorized:
+        # Dataset review feedback stays active after a replacement is approved.
+        feedback = scoped_feedback if (prior_id, prior_version) == scoped_predecessor else None
+        request = (
+            follow_up_revision_request(context, prior) if predecessor_in_thread and feedback is None else None
+        )
+        if feedback is None and predecessor_in_thread and request is None:
+            feedback = current_dataset_review_feedback(context, prior)
+        if request is None and feedback is None:
             raise ToolExecutionError(
                 "PLAN_REVISION_NOT_AUTHORIZED",
                 (
@@ -1643,23 +1751,53 @@ def _save_dataset_plan(
                 ),
                 recoverable=True,
             )
-    try:
-        reference = _store(context).save_dataset_plan(
-            plan,
-            prior_id=prior_id,
-            prior_version=prior_version,
-            provenance={
-                "study_id": study.study_id,
-                "thread_id": context.thread_id,
-                "producer": "dbrag-save_dataset_plan",
-            },
-        )
-    except KeyError as error:
-        raise ToolExecutionError(
-            "ARTIFACT_STALE",
-            "The prior dataset plan revision is stale.",
-            recoverable=True,
-        ) from error
+        if request is not None or (nhanes_source and feedback):
+            try:
+                prior_plan = dataset_plan_from_artifact(prior)
+            except ValueError as error:
+                raise ToolExecutionError(
+                    "PLAN_STUDY_LINEAGE_INVALID", str(error), recoverable=True,
+                ) from error
+            prior_source = source_for_plan(_require_plan_study(context, prior_plan), prior_plan)
+            expanded_cycles = (request and nhanes_source and nhanes_source.cycles and prior_source
+                               and prior_source.cycle in {m.cycle for m in plan.cycle_mappings})
+            if prior_plan.study_id != plan.study_id and not expanded_cycles:
+                raise ToolExecutionError(
+                    "STUDY_REFERENCE_MISMATCH",
+                    "A dataset plan revision cannot switch studies.",
+                    recoverable=True,
+                )
+            version = prior.version + 1
+            reference = store.save_artifact(
+                kind="dataset_plan",
+                status="draft",
+                version=version,
+                content=plan.model_dump(mode="json"),
+                provenance={
+                    **provenance,
+                    "revision_of": {
+                        "id": prior.id, "kind": prior.kind, "version": prior.version,
+                    },
+                    **({"revision_request": request} if request else {}),
+                    **({"nhanes_revision_feedback": {"id": feedback.id, "version": feedback.version}}
+                       if nhanes_source and feedback else {}),
+                },
+                summary=f"Dataset plan version {version}",
+            )
+    if reference is None:
+        try:
+            reference = store.save_dataset_plan(
+                plan,
+                prior_id=prior_id,
+                prior_version=prior_version,
+                provenance=provenance,
+            )
+        except KeyError as error:
+            raise ToolExecutionError(
+                "ARTIFACT_STALE",
+                "The prior dataset plan revision is stale.",
+                recoverable=True,
+            ) from error
     return ToolResult(
         message=(
             f"Saved dataset plan plan_id={reference.id} "
@@ -2331,6 +2469,10 @@ def _validate_dataset_plan(
             recoverable=True,
         ) from error
     study = _require_plan_study(context, plan)
+    if source := source_for_plan(study, plan):
+        from epi_agent.nhanes_mcp.workflow import validate_plan
+        validate_plan(plan, context, source)
+        return ToolResult(message="Dataset plan passed CDC codebook, join, reduction and filter validation.", artifacts=(reference,))
     source_ids = set(study.data_sources)
     constraints, issues = _normalized_value_constraints(plan, source_ids)
 
@@ -2504,11 +2646,13 @@ def _plan_reference_columns(plan: DatasetPlan) -> list[dict[str, Any]]:
     ]
 
 
-def _plan_row_filters(plan: DatasetPlan) -> dict[str, Any]:
+def _plan_row_filters(
+    plan: DatasetPlan, *, reference_keys: set[FieldReference] | None = None,
+) -> dict[str, Any]:
     try:
         resolved = resolve_filter_references(
             plan.filters,
-            available_fields=_plan_reference_keys(plan),
+            available_fields=_plan_reference_keys(plan) if reference_keys is None else reference_keys,
         )
     except FilterReferenceResolutionError as error:
         raise ToolExecutionError(
@@ -2603,6 +2747,8 @@ def _validated_sql_artifact(
     origin: str,
     tables: list[str],
     columns: list[dict[str, Any]],
+    source_run: dict[str, Any] | None = None,
+    reference_keys: set[FieldReference] | None = None,
 ) -> Any:
     existing = next(
         (
@@ -2616,6 +2762,7 @@ def _validated_sql_artifact(
             and artifact.content.get("plan_version") == plan_version
             and artifact.content.get("sql_sha256") == validated.sha256
             and artifact.content.get("sql") == validated.sql
+            and artifact.content.get("nhanes_mcp") == source_run
         ),
         None,
     )
@@ -2628,13 +2775,14 @@ def _validated_sql_artifact(
             )
         return existing
 
-    row_filters = _plan_row_filters(plan)
+    row_filters = _plan_row_filters(plan, reference_keys=reference_keys)
     protected_columns = _plan_protected_columns(plan)
     reference = _store(context).save_artifact(
         kind="validated_sql",
         status="approved",
         content={
             "status": "validated",
+            **({"nhanes_mcp": source_run} if source_run else {}),
             "origin": origin,
             "sql": validated.sql,
             "sql_sha256": validated.sha256,
@@ -2684,6 +2832,8 @@ def _validate_and_extract(
         plan_id=plan_id,
         plan_version=plan_version,
     )
+    if plan.source_codebooks or source_for_plan(_require_plan_study(context, plan), plan):
+        raise ToolExecutionError("NHANES_EXTRACTION_REQUIRED", "Call nhanes-extract with the exact reviewed plan ID and version.", recoverable=True)
     columns = _plan_columns(plan)
     reference_columns = _plan_reference_columns(plan)
     tables = list(
@@ -2764,6 +2914,31 @@ def _replacement_predecessor(
     *,
     plan_id: str,
     plan_version: int,
+    python_study_id: str | None = None,
+) -> tuple[Any, ArtifactRef] | None:
+    replacement = _reviewed_replacement(
+        arguments, context, plan_id=plan_id, plan_version=plan_version, python_study_id=python_study_id,
+    )
+    if python_study_id is not None:
+        lineage = {"plan_id": plan_id, "plan_version": plan_version, "study_id": python_study_id,
+                   "thread_id": context.thread_id}
+        if replacement is not None:
+            dataset, _ = replacement
+            lineage.update(predecessor_dataset_id=dataset.id, predecessor_dataset_version=dataset.version)
+        try:
+            context.artifact_store.nhanes_pending_ancestors(lineage)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ToolExecutionError(
+                "PREDECESSOR_LINEAGE_MISMATCH",
+                f"Python dataset approval cannot resolve its pending replacement ancestry: {error}",
+                recoverable=True,
+            ) from error
+    return replacement
+
+
+def _reviewed_replacement(
+    arguments: dict[str, Any], context: ToolContext, *, plan_id: str, plan_version: int,
+    python_study_id: str | None,
 ) -> tuple[Any, ArtifactRef] | None:
     predecessor_id = arguments.get("predecessor_dataset_id")
     predecessor_version = arguments.get("predecessor_dataset_version")
@@ -2825,6 +3000,8 @@ def _replacement_predecessor(
             and artifact.content.get("dataset_version") == predecessor.version
             and artifact.content.get("plan_id") == plan_id
             and artifact.content.get("plan_version") == plan_version
+            and artifact.content.get("extraction_code_id") == predecessor_provenance.get("extraction_code_id")
+            and artifact.content.get("extraction_code_version") == predecessor_provenance.get("extraction_code_version")
             and artifact.content.get("sql_id")
             == predecessor_provenance.get("sql_id")
             and artifact.content.get("sql_version")
@@ -2839,11 +3016,24 @@ def _replacement_predecessor(
             "Replacement requires matching human feedback for the predecessor.",
             recoverable=True,
         )
-    return predecessor, ArtifactRef(
-        id=feedback.id,
-        kind=feedback.kind,
-        version=feedback.version,
-    )
+    feedback_ref = ArtifactRef(id=feedback.id, kind=feedback.kind, version=feedback.version)
+    if python_study_id is not None:
+        try:
+            saved_feedback = context.artifact_store.require_nhanes_reference(feedback_ref)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ToolExecutionError("PREDECESSOR_LINEAGE_MISMATCH", "Replacement feedback has a stale identity.",
+                                     recoverable=True) from error
+        if saved_feedback != feedback or not python_review_evidence_matches(
+            predecessor, saved_feedback, dataset_id=predecessor_id, dataset_version=predecessor_version,
+            plan_id=plan_id, plan_version=plan_version, study_id=python_study_id, thread_id=context.thread_id,
+        ):
+            raise ToolExecutionError(
+                "PREDECESSOR_LINEAGE_MISMATCH",
+                "Python replacement requires a pending subset and nonempty human feedback with matching "
+                "dataset, execution, approved plan, study and thread references.",
+                recoverable=True,
+            )
+    return predecessor, feedback_ref
 
 
 def _predecessor_identity(
@@ -2887,6 +3077,24 @@ def _deterministic_agent_dataset_id(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return f"subset-agent-{digest[:20]}"
+
+
+def _dataset_family_bases(
+    *, thread_id: str, plan_id: str, plan_version: int, execution_id: str, execution_version: int,
+    predecessor: tuple[str, int] | None,
+) -> tuple[str, str | None]:
+    """Original family and, for a replacement, its deterministic ordinary recovery family."""
+    identity = dict(thread_id=thread_id, plan_id=plan_id, plan_version=plan_version,
+                    sql_id=execution_id, sql_version=execution_version)
+    base = _deterministic_agent_dataset_id(**identity, predecessor=predecessor)
+    if predecessor is None:
+        return base, None
+    ordinary = _deterministic_agent_dataset_id(**identity, predecessor=None)
+    digest = hashlib.sha256(json.dumps(
+        {"ordinary_base": ordinary, "failed_replacement_base": base},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    return base, f"subset-agent-{digest[:20]}"
 
 
 def _canonical_content_sha256(content: dict[str, Any]) -> str:
@@ -2998,9 +3206,14 @@ def _dataset_result(
             f" predecessor_dataset_id={replacement['predecessor_id']} "
             f"reused={str(reused).lower()}."
         )
+    provenance = dataset.content.get("provenance") or {}
+    if provenance.get("extraction_code_id"):
+        execution = "Python preparation" if provenance.get("language") == "python" else "dataset preparation"
+    else:
+        execution = "validated SQL"
     return ToolResult(
         message=(
-            f"{'Reused' if reused else 'Executed'} validated SQL "
+            f"{'Reused' if reused else 'Executed'} {execution} "
             f"dataset_id={dataset.id} version={dataset.version} "
             f"status={dataset.status} rows={dataset.content.get('row_count', 0)} "
             f"columns={dataset.content.get('column_count', 0)}{suffix}"
@@ -3100,20 +3313,17 @@ def _validate_attempt_replacement_control(
             "Replacement control does not match predecessor lineage."
         )
     try:
-        predecessor = context.artifact_store.require(
-            ArtifactRef(
-                id=str(replacement["predecessor_id"]),
-                kind=str(replacement["predecessor_kind"]),
-                version=int(replacement["predecessor_version"]),
-            )
-        )
-        feedback = context.artifact_store.require(
-            ArtifactRef(
-                id=str(replacement["feedback_id"]),
-                kind=str(replacement["feedback_kind"]),
-                version=int(replacement["feedback_version"]),
-            )
-        )
+        if lineage.get("extraction_code_id"):
+            predecessor = context.artifact_store.require_nhanes_reference(ArtifactRef(
+                id=replacement["predecessor_id"], kind=replacement["predecessor_kind"], version=replacement["predecessor_version"],
+            ))
+            feedback = context.artifact_store.require_nhanes_reference(ArtifactRef(
+                id=replacement["feedback_id"], kind=replacement["feedback_kind"], version=replacement["feedback_version"],
+            ))
+        else:
+            predecessor_ref, feedback_ref = _attempt_commit_references(attempt)
+            predecessor = context.artifact_store.require(predecessor_ref)
+            feedback = context.artifact_store.require(feedback_ref)
     except (KeyError, TypeError, ValueError) as error:
         raise _durable_collision(
             "Replacement control references unavailable artifacts."
@@ -3122,6 +3332,12 @@ def _validate_attempt_replacement_control(
         predecessor.content.get("provenance") or {}
     )
     feedback_content = dict(feedback.content)
+    if lineage.get("extraction_code_id") and not python_review_evidence_matches(
+        predecessor, feedback, dataset_id=predecessor_id, dataset_version=predecessor_version,
+        plan_id=lineage["plan_id"], plan_version=lineage["plan_version"], study_id=lineage["study_id"],
+        thread_id=lineage["thread_id"],
+    ):
+        raise _durable_collision("Python replacement predecessor or feedback has inconsistent review lineage.")
     if (
         predecessor.id != predecessor_id
         or predecessor.version != predecessor_version
@@ -3144,6 +3360,8 @@ def _validate_attempt_replacement_control(
         or feedback_content.get("dataset_version") != predecessor.version
         or feedback_content.get("plan_id") != lineage.get("plan_id")
         or feedback_content.get("plan_version") != lineage.get("plan_version")
+        or feedback_content.get("extraction_code_id") != predecessor_provenance.get("extraction_code_id")
+        or feedback_content.get("extraction_code_version") != predecessor_provenance.get("extraction_code_version")
         or feedback_content.get("sql_id")
         != predecessor_provenance.get("sql_id")
         or feedback_content.get("sql_version")
@@ -3166,8 +3384,7 @@ def _validate_canonical_dataset_lineage(
         "thread_id": lineage.get("thread_id"),
         "plan_id": lineage.get("plan_id"),
         "plan_version": lineage.get("plan_version"),
-        "sql_id": lineage.get("sql_id"),
-        "sql_version": lineage.get("sql_version"),
+        **{key: lineage[key] for key in (execution_lineage_key(lineage) + "_id", execution_lineage_key(lineage) + "_version")},
     }
     if any(provenance.get(key) != value for key, value in expected.items()):
         raise _durable_collision(
@@ -3181,7 +3398,12 @@ def _validate_canonical_dataset_lineage(
         raise _durable_collision(
             "Canonical dataset artifact references do not match lineage."
         )
-    if provenance.get("sql") != validated_sql:
+    if execution_lineage_key(lineage) == "extraction_code":
+        if any(k in provenance for k in ("sql", "sql_id", "sql_version", "sql_candidate_artifact_id")):
+            raise _durable_collision("Python dataset has conflicting SQL provenance.")
+        if provenance.get("language") != "python" or provenance.get("code_sha256") != hashlib.sha256(validated_sql.encode()).hexdigest():
+            raise _durable_collision("Canonical dataset code hash differs from its execution record.")
+    elif provenance.get("sql") != validated_sql:
         raise _durable_collision(
             "Canonical dataset SQL does not match the validated SQL artifact."
         )
@@ -3205,7 +3427,8 @@ def _validate_canonical_dataset_lineage(
         str(alias).strip()
         for alias in list(lineage.get("expected_output_aliases") or [])
     ]
-    if not _projected_aliases_are_covered(expected_aliases, physical_columns):
+    if ((execution_lineage_key(lineage) == "extraction_code" and expected_aliases != physical_columns)
+            or not _projected_aliases_are_covered(expected_aliases, physical_columns)):
         raise _durable_collision(
             "Canonical dataset is missing a projected SQL alias."
         )
@@ -3256,6 +3479,13 @@ def _verify_canonical_attempt_dataset(
             f"Canonical dataset could not be read: {type(error).__name__}.",
             recoverable=True,
         ) from error
+    source_evidence = canonical.get("provenance", {}).get("nhanes_mcp")
+    if canonical.get("provenance", {}).get("source") == "nhanes_mcp":
+        key = execution_lineage_key(lineage)
+        sql_record = _require_artifact(context, artifact_id=lineage[key+"_id"], version=lineage[key+"_version"],
+                                       kind="validated_sql" if key == "sql" else key)
+        if not source_evidence or source_evidence != sql_record.content.get("nhanes_mcp"):
+            raise _durable_collision("Dataset source evidence differs from its validated transformation record.")
     if canonical != dict(attempt.get("dataset") or {}):
         raise _durable_collision(
             "Persistence journal dataset snapshot does not match canonical metadata."
@@ -3905,14 +4135,18 @@ def _persist_extraction_result(
     *,
     stored_plan: Any,
     plan: DatasetPlan,
-    sql_artifact: Any,
-    validated: ValidatedExtractionSql,
+    sql_artifact: Any = None,
+    extraction_artifact: Any = None,
+    validated: ValidatedExtractionSql | None = None,
     execution: SqlExecutionResult | None,
-) -> ToolResult:
+    source_catalog: SchemaCatalog | None = None,
+    resume_only: bool = False,
+) -> ToolResult | None:
+    record = extraction_artifact or sql_artifact
     base_id = _deterministic_agent_dataset_id(
         thread_id=context.thread_id, plan_id=arguments["plan_id"],
-        plan_version=int(arguments["plan_version"]), sql_id=sql_artifact.id,
-        sql_version=sql_artifact.version, predecessor=_predecessor_identity(arguments),
+        plan_version=int(arguments["plan_version"]), sql_id=record.id,
+        sql_version=record.version, predecessor=_predecessor_identity(arguments),
     )
     try:
         with dataset_persistence_lock(
@@ -3921,7 +4155,7 @@ def _persist_extraction_result(
         ):
             return _persist_extraction_result_locked(
                 arguments, context, stored_plan=stored_plan, plan=plan,
-                sql_artifact=sql_artifact, validated=validated, execution=execution,
+                sql_artifact=sql_artifact, extraction_artifact=extraction_artifact, validated=validated, execution=execution, source_catalog=source_catalog, resume_only=resume_only,
             )
     except OSError as error:
         raise ToolExecutionError(
@@ -3937,14 +4171,17 @@ def _persist_extraction_result_locked(
     *,
     stored_plan: Any,
     plan: DatasetPlan,
-    sql_artifact: Any,
-    validated: ValidatedExtractionSql,
+    sql_artifact: Any = None,
+    extraction_artifact: Any = None,
+    validated: ValidatedExtractionSql | None = None,
     execution: SqlExecutionResult | None,
-) -> ToolResult:
+    source_catalog: SchemaCatalog | None = None,
+    resume_only: bool = False,
+) -> ToolResult | None:
     plan_id = arguments["plan_id"]
     plan_version = int(arguments["plan_version"])
     study = _require_plan_study(context, plan)
-    schema_catalog = study.catalog
+    schema_catalog = source_catalog if source_catalog is not None else study.catalog
     if not isinstance(schema_catalog, SchemaCatalog):
         raise ToolExecutionError(
             "DATASET_SCHEMA_CATALOG_UNAVAILABLE",
@@ -3953,40 +4190,39 @@ def _persist_extraction_result_locked(
             details={"study_id": plan.study_id},
         )
     predecessor_identity = _predecessor_identity(arguments)
-    sql_content = dict(sql_artifact.content)
-    if sql_artifact.provenance.get("study_id") != plan.study_id:
+    record = extraction_artifact or sql_artifact
+    python = extraction_artifact is not None
+    sql_content = dict(record.content)
+    if python and not (
+        record.kind == "extraction_code" and record.status == "approved" and sql_content.get("language") == "python"
+        and sql_content.get("plan_id") == plan_id and sql_content.get("plan_version") == plan_version
+        and record.provenance.get("thread_id") == context.thread_id
+        and hashlib.sha256(sql_content["code"].encode()).hexdigest() == sql_content["code_sha256"]
+    ):
+        raise _durable_collision("Python preparation record does not match the approved plan and thread.")
+    if record.provenance.get("study_id") != plan.study_id:
         raise ToolExecutionError(
             "STUDY_REFERENCE_MISMATCH",
             "Validated SQL and its dataset plan identify different studies.",
             recoverable=False,
         )
-    base_dataset_id = _deterministic_agent_dataset_id(
-        thread_id=context.thread_id,
-        plan_id=plan_id,
-        plan_version=plan_version,
-        sql_id=sql_artifact.id,
-        sql_version=sql_artifact.version,
-        predecessor=predecessor_identity,
+    base_dataset_id, recovery_base = _dataset_family_bases(
+        thread_id=context.thread_id, plan_id=plan_id, plan_version=plan_version,
+        execution_id=record.id, execution_version=record.version, predecessor=predecessor_identity,
     )
     from graph.state import MetaKeys
 
     columns = _plan_columns(plan)
     tables = [str(table) for table in list(sql_content.get("tables") or [])]
-    validated_sql = validated.sql
-    candidate = PreparedSqlCandidate(
-        question=plan.goal,
-        sql=validated.sql,
-        tables=tables,
-        columns=columns,
-        selection_id=plan_id,
-        row_filters=_plan_row_filters(plan),
-        protected_columns=_plan_protected_columns(plan),
-        applied_filters=[],
+    validated_sql = sql_content["code"] if python else validated.sql
+    # The MCP SQL artifact preserves the compiler's resolved filter scope for replay.
+    row_filters = (
+        sql_content["row_filters"]
+        if sql_content.get("origin") == "nhanes_mcp_reviewed_plan"
+        else _plan_row_filters(plan)
     )
-    expected_output_aliases = _validated_sql_output_aliases(candidate.sql)
-    approved_selected_columns = db_rag_persistence.serialize_columns(
-        candidate.columns
-    )
+    expected_output_aliases = sql_content["projection"] if python else _validated_sql_output_aliases(validated_sql)
+    approved_selected_columns = db_rag_persistence.serialize_columns(columns)
     methods = _persistence_store_methods(context)
     lineage = _dataset_persistence_lineage(
         context,
@@ -3994,14 +4230,17 @@ def _persist_extraction_result_locked(
         plan_id=plan_id,
         plan_version=plan_version,
         plan_content=dict(stored_plan.content),
-        sql_id=sql_artifact.id,
-        sql_version=sql_artifact.version,
+        sql_id=record.id,
+        sql_version=record.version,
         sql_content=sql_content,
         expected_output_aliases=expected_output_aliases,
-        approved_selected_tables=candidate.tables,
+        approved_selected_tables=tables,
         approved_selected_columns=approved_selected_columns,
         predecessor=predecessor_identity,
     )
+    if python:
+        lineage = {key.replace("sql_", "extraction_code_", 1) if key.startswith("sql_") else key: value
+                   for key, value in lineage.items()}
     runtime_root = _dataset_root(context)
     snapshot = context.artifact_store.snapshot()
     registered_ids = tuple(
@@ -4017,18 +4256,7 @@ def _persist_extraction_result_locked(
     )
     dataset_id = family[-1] if family else base_dataset_id
     normalized_recovery = False
-    recovery_base = None
-    if predecessor_identity is not None:
-        ordinary_base = _deterministic_agent_dataset_id(
-            thread_id=context.thread_id, plan_id=plan_id,
-            plan_version=plan_version, sql_id=sql_artifact.id,
-            sql_version=sql_artifact.version, predecessor=None,
-        )
-        digest = hashlib.sha256(json.dumps(
-            {"ordinary_base": ordinary_base, "failed_replacement_base": base_dataset_id},
-            sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")).hexdigest()
-        recovery_base = f"subset-agent-{digest[:20]}"
+    if recovery_base is not None:
         recovery_family = dataset_attempt_family_ids(
             runtime_root=runtime_root, base_dataset_id=recovery_base,
             registered_ids=registered_ids,
@@ -4070,7 +4298,7 @@ def _persist_extraction_result_locked(
                 try:
                     replacement = _replacement_predecessor(
                         arguments, context, plan_id=plan_id,
-                        plan_version=plan_version,
+                        plan_version=plan_version, python_study_id=plan.study_id if python else None,
                     )
                 except (ToolExecutionError, KeyError, TypeError, ValueError):
                     replacement = None
@@ -4086,6 +4314,11 @@ def _persist_extraction_result_locked(
                 ordinal = int(dataset_id[len(base_dataset_id) + 7:]) if dataset_id != base_dataset_id else 0
                 dataset_id = f"{base_dataset_id}-retry-{ordinal + 1}"
 
+    if resume_only:
+        # All durable families, including recoverable journals, have been checked.
+        # Source providers may now acquire inputs for a genuinely new execution.
+        return None
+
     final_paths = generated_dataset_artifact_paths(
         dataset_root=context.thread_storage.datasets, dataset_id=dataset_id,
     )
@@ -4099,6 +4332,7 @@ def _persist_extraction_result_locked(
     elif not normalized_recovery:
         replacement_control = _replacement_control(_replacement_predecessor(
             arguments, context, plan_id=plan_id, plan_version=plan_version,
+            python_study_id=plan.study_id if python else None,
         ))
     if attempt is None:
         attempt_record = {
@@ -4129,6 +4363,8 @@ def _persist_extraction_result_locked(
             attempt = refreshed
     _write_attempt_journal(context, runtime_root=runtime_root, attempt=attempt)
     if execution is None:
+        if python:
+            raise _durable_collision("Missing approved Python job output.")
         try:
             execution = execute_validated_extraction_sql(
                 validated,
@@ -4171,18 +4407,25 @@ def _persist_extraction_result_locked(
             ],
         ]
     ]
+    if plan.cycle_mappings:
+        grain_columns.insert(0, "CYCLE")
     approved_selection = {
         "selection_id": plan_id,
         "source_question": plan.goal,
         "goal_text": plan.goal,
-        "tables": candidate.tables,
+        "tables": tables,
         "columns": approved_selected_columns,
-        "row_filters": candidate.row_filters,
-        "protected_columns": candidate.protected_columns,
+        "row_filters": row_filters,
+        "protected_columns": _plan_protected_columns(plan),
     }
+    candidate = approved_selection if python else PreparedSqlCandidate(
+        question=plan.goal, sql=validated_sql, tables=tables, columns=columns, selection_id=plan_id,
+        row_filters=row_filters, protected_columns=approved_selection["protected_columns"], applied_filters=[],
+    )
+    persist_subset = db_rag_persistence.persist_subset_artifact if python else db_rag_persistence.persist_sql_subset_artifact
     try:
         _state, artifact, staged = (
-            db_rag_persistence.persist_sql_subset_artifact(
+            persist_subset(
                 {
                     "artifacts": context.artifact_store.snapshot(),
                     "meta": {MetaKeys.THREAD_ID: context.thread_id},
@@ -4191,15 +4434,17 @@ def _persist_extraction_result_locked(
                 approved_selection,
                 execution,
                 schema_catalog=schema_catalog,
+                **({"nhanes_mcp": sql_content["nhanes_mcp"]} if "nhanes_mcp" in sql_content else {}),
                 study_id=plan.study_id,
                 selection_artifact_id=plan_id,
-                sql_candidate_artifact_id=sql_artifact.id,
+                sql_candidate_artifact_id=None if python else record.id,
+                **({"extraction_artifact": record} if python else {}),
                 plan_id=plan_id,
                 plan_version=plan_version,
-                sql_version=sql_artifact.version,
+                sql_version=record.version,
                 dataset_id=dataset_id,
                 dataset_name=deterministic_dataset_name(goal_text=plan.goal),
-                exact_sql=validated_sql,
+                exact_sql=None if python else validated_sql,
                 predecessor_dataset_id=(
                     predecessor_identity[0]
                     if predecessor_identity
@@ -4385,7 +4630,7 @@ def _inspect_dataset(
     )
 
 
-def build_db_rag_tool_registry() -> ToolRegistry:
+def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
     definitions: list[
         tuple[str, str, type[BaseModel], bool, bool, Callable[..., ToolResult]]
     ] = [
@@ -4424,6 +4669,13 @@ def build_db_rag_tool_registry() -> ToolRegistry:
             True,
             False,
             _inspect_table,
+        ),
+        (
+            "assess_requirements",
+            "Before a participant-data clarification, assess every requested concept for the selected study. "
+            "Cite exact metadata artifact references and documented physical fields or candidate inputs. "
+            "Negatives apply only to checked metadata. Pass the returned assessment_ref to clarification.",
+            AssessRequirementsArguments, False, False, assess_requirements,
         ),
         (
             "find_join_paths",
@@ -4501,11 +4753,25 @@ def build_db_rag_tool_registry() -> ToolRegistry:
                 args_model=args_model,
                 read_only=read_only,
                 interrupting=interrupting,
+                evidence_capabilities={
+                    "list_studies": ("route",),
+                    "search_catalog": ("ground_schema",),
+                    "inspect_table": ("ground_schema", "record_access_possible"),
+                    "find_join_paths": ("ground_schema", "record_access_possible"),
+                    "profile_relationship": ("ground_schema", "record_access_possible"),
+                    "save_dataset_plan": ("plan_dataset",),
+                    "validate_dataset_plan": ("validate", "record_access_possible"),
+                    "validate_and_extract": ("retrieve_records", "create_dataset"),
+                    "inspect_dataset": ("inspect_dataset",),
+                }.get(operation, ()),
             ),
             handler=handler,
         )
         for operation, description, args_model, read_only, interrupting, handler in definitions
     ]
+    if studies and any(nhanes_source_for(study) for study in studies.values):
+        from epi_agent.nhanes_mcp.workflow import tools as nhanes_tools
+        tools.extend(nhanes_tools())
     tools.append(RequestDatasetPlanReviewTool())
     tools.append(RequestDatasetReviewTool())
     return ToolRegistry(tools)

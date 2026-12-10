@@ -43,6 +43,7 @@ export default function DbRagReview({
 }: Props) {
   const groups = interrupt.view.concept_groups;
   const filters = interrupt.view.filters;
+  const { cycles = [], warnings = [], technical_details: technicalDetails } = interrupt.view;
   const requiredFields = interrupt.view.required_fields ?? [];
   const dataLinkage: ReviewDataLinkage = {
     relationships: interrupt.view.joins,
@@ -154,6 +155,14 @@ export default function DbRagReview({
         <div>
           <h2 id="db-rag-heading">Review dataset plan</h2>
           <p>{interrupt.view.goal}</p>
+          {cycles.length > 0 ? (
+            <p className="db-rag-review-cycles">Selected releases · {cycles.join(" · ")}</p>
+          ) : null}
+          {warnings.length > 0 ? (
+            <ul className="db-rag-review-warnings" aria-label="Scientific warnings">
+              {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+            </ul>
+          ) : null}
         </div>
         <div className="db-rag-review-mode" aria-label="DB-RAG review mode">
           <button
@@ -174,6 +183,13 @@ export default function DbRagReview({
           </button>
         </div>
       </header>
+
+      {technicalDetails ? (
+        <details className="db-rag-technical-details" key={interrupt.id}>
+          <summary>Technical details</summary>
+          <p>{technicalDetails}</p>
+        </details>
+      ) : null}
 
       {visibleGroups.map(renderGroup)}
 

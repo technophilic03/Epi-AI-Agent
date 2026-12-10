@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 import uuid
@@ -49,12 +50,14 @@ from api.schemas import (
     ClarificationExchange,
     ConversationAttachment,
     ConversationMessage,
+    ConversationCost,
     DatasetProvenance,
     DatasetPreview,
     DatasetSchemaResponse,
     DatasetSummary,
     FileArtifactSummary,
     ModelOption,
+    ProvenanceArtifactIdentity,
     RunStatus,
     RuntimeInfo,
     RuntimeOptions,
@@ -65,7 +68,12 @@ from api.schemas import (
 )
 from api.activity_store import SqliteActivityStore
 from api.conversation_history import ConversationHistoryStore, OpenAIConversationTitleGenerator
+from utils.ai_budget import BudgetExceeded, BudgetUnavailable
+from utils.conversation_cost import ConversationCostStore
 from epi_agent.analysis_artifacts import AnalysisRun
+from epi_agent.artifacts import StoredArtifact
+from epi_agent.db_rag.tools import _canonical_content_sha256
+from epi_agent.runtimes.python import PythonExecutionProvenance
 from epi_agent.tool_call_protocol import follow_up_message_patch
 from graph.conversation_events import (
     append_conversation_event,
@@ -87,7 +95,7 @@ from utils.attachment_artifacts import (
     validate_message_attachment_limits,
 )
 from utils.attachment_readers import AttachmentReaderService
-from utils.user_storage import ThreadStorageScope, UserStorageLayout
+from utils.user_storage import ThreadStorageScope, UserStorageLayout, owner_storage_key
 from utils.display_history import build_display_history
 from utils.export_thread import build_thread_export
 from db_rag.embedding_startup import (
@@ -174,6 +182,18 @@ def _provider_error_markers(value: Any) -> set[str]:
 
 
 def _run_failure(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, BudgetExceeded):
+        return _public_failure(
+            "DAILY_AI_BUDGET_EXHAUSTED",
+            "The shared daily AI allowance is exhausted or reserved by active work. "
+            "Try again after active work finishes or after midnight New York time.",
+        )
+    if isinstance(exc, BudgetUnavailable):
+        return _public_failure(
+            "AI_BUDGET_UNAVAILABLE",
+            "AI budget accounting or model pricing is unavailable. No further paid call was started. "
+            "Please contact the app owner.",
+        )
     if isinstance(exc, (APITimeoutError, httpx.TimeoutException)):
         return _public_failure(
             "MODEL_REQUEST_TIMEOUT",
@@ -366,6 +386,37 @@ class ReadOnlyCheckpointSnapshot:
     values: dict[str, Any]
     next: tuple[str, ...]
     interrupts: tuple[Any, ...]
+
+
+def _matches_versioned_identity(
+    artifact_id: Any, version: Any, reference: ProvenanceArtifactIdentity,
+) -> bool:
+    return artifact_id == reference.id and type(version) is int and version == reference.version
+
+
+def _validate_sql_plan_lineage(dataset: dict[str, Any], sql: StoredArtifact) -> None:
+    has_content_plan = "plan_id" in sql.content or "plan_version" in sql.content
+    has_lineage_plan = "plan" in sql.provenance
+    if not has_content_plan and not has_lineage_plan:
+        return  # Historical SQL artifacts did not record a plan reference.
+    try:
+        plan = ProvenanceArtifactIdentity(
+            id=dataset.get("plan_id"),
+            version=dataset.get("plan_version"),
+            kind="dataset_plan",
+        )
+    except ValidationError as exc:
+        raise ValueError("Dataset SQL plan lineage is invalid") from exc
+    if has_content_plan and not _matches_versioned_identity(
+        sql.content.get("plan_id"), sql.content.get("plan_version"), plan,
+    ):
+        raise ValueError("Dataset SQL plan lineage is invalid")
+    if has_lineage_plan:
+        lineage = sql.provenance["plan"]
+        if not isinstance(lineage, dict) or not _matches_versioned_identity(
+            lineage.get("id"), lineage.get("version"), plan,
+        ):
+            raise ValueError("Dataset SQL plan lineage is invalid")
 
 
 def _matches_pending_analysis_review(
@@ -618,6 +669,7 @@ def _cancelled_turn_patch(
 @dataclass
 class ApiGraphRunner:
     app: Any
+    after_invoke: Callable[[], None] | None = None
     _jobs: dict[str, GraphJob] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -625,7 +677,10 @@ class ApiGraphRunner:
         with self._lock:
             job = self._jobs.get(thread_id)
             if isinstance(job, GraphJob):
-                return dict(job.status)
+                status = dict(job.status)
+                if status["state"] == "running" and (phase := job.token.analysis_phase):
+                    status["analysis_phase"] = phase
+                return status
             if isinstance(job, dict):
                 return dict(job)
             return _idle_status()
@@ -648,8 +703,12 @@ class ApiGraphRunner:
             for parameter in parameter_map.values()
         ) or all(option in parameter_map for option in boundary_options)
         if accepts_options:
-            return invoke(payload, config, **boundary_options)
-        return invoke(payload, config)
+            result = invoke(payload, config, **boundary_options)
+        else:
+            result = invoke(payload, config)
+        if self.after_invoke is not None:
+            self.after_invoke()
+        return result
 
     def _supports_invoke_options(self, *options: str) -> bool:
         invoke = getattr(self.app, "invoke", None)
@@ -970,8 +1029,11 @@ class ApiGraphRunner:
     ) -> dict[str, Any]:
         config = checkpoint_config or graph_config(thread_id)
 
+        previous_queue_wait = job.token.queue_wait_seconds
+
         def timed_out() -> bool:
-            return time.monotonic() - monotonic_started_at >= timeout_seconds
+            elapsed = time.monotonic() - monotonic_started_at
+            return elapsed - (job.token.queue_wait_seconds - previous_queue_wait) >= timeout_seconds
 
         def store() -> None:
             with self._lock:
@@ -1184,10 +1246,7 @@ class GraphBuildContext:
 
 
 GraphFactory = Callable[[RuntimeSettings, GraphBuildContext], CompiledStateGraph]
-TitleGeneratorFactory = Callable[
-    [RuntimeSettings, str],
-    OpenAIConversationTitleGenerator,
-]
+TitleGeneratorFactory = Callable[..., OpenAIConversationTitleGenerator | None]
 
 
 @dataclass
@@ -1223,6 +1282,10 @@ class ReportAgentApiRuntime:
     title_generator: OpenAIConversationTitleGenerator | None = None
     title_generator_factory: TitleGeneratorFactory | None = None
     activity_store: SqliteActivityStore | None = None
+    conversation_cost_store: ConversationCostStore | None = None
+    execution_acknowledger: Any | None = None
+    _acknowledged_execution_jobs: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
+    _acknowledgement_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _threads: dict[tuple[str, str], ThreadRuntime] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _attachment_store: LocalAttachmentStore | None = field(
@@ -1572,7 +1635,10 @@ class ReportAgentApiRuntime:
                         if not resolved_key and identity.session_id != LOCAL_SESSION_ID:
                             raise ValueError("provider_api_key is required")
                         thread.app = self.graph_factory(thread.settings, context)
-                    thread.runner = ApiGraphRunner(thread.app)
+                    thread.runner = ApiGraphRunner(
+                        thread.app,
+                        after_invoke=lambda: self._acknowledge_durable_execution_artifacts(identity, thread_id),
+                    )
                     thread.credential_session_id = identity.session_id
                     thread.release_when_idle = False
                 assert thread.runner is not None
@@ -1616,6 +1682,96 @@ class ReportAgentApiRuntime:
             next=next_nodes,
             interrupts=tuple(interrupts),
         )
+
+    def _acknowledge_durable_execution_artifacts(
+        self,
+        identity: RequestIdentity,
+        thread_id: str,
+    ) -> None:
+        if self.execution_acknowledger is None:
+            return
+        try:
+            snapshot = self._read_only_checkpoint(identity, thread_id)
+            if snapshot is None:
+                return
+            values = getattr(snapshot, "values", None)
+            if not isinstance(values, dict):
+                return
+            artifacts = values.get("artifacts")
+            if not isinstance(artifacts, dict):
+                return
+            files = artifacts.get("files")
+            if not isinstance(files, dict):
+                return
+
+            expected_owner_key = owner_storage_key(identity.owner_user_id)
+            job_ids: set[str] = set()
+            for record in files.values():
+                if not isinstance(record, dict) or record.get("kind") != "analysis_run":
+                    continue
+                stored = record.get("content")
+                if not isinstance(stored, dict) or stored.get("kind") != "analysis_run":
+                    continue
+                provenance = stored.get("provenance")
+                if (
+                    not isinstance(provenance, dict)
+                    or provenance.get("producer") != "epi_agent"
+                    or provenance.get("thread_id") != thread_id
+                ):
+                    continue
+                try:
+                    content = stored.get("content")
+                    if not isinstance(content, dict):
+                        continue
+                    run = AnalysisRun.model_validate(content)
+                    runtime = run.runtime
+                    if not isinstance(runtime, dict):
+                        continue
+                    execution_payload = runtime.get("execution")
+                    if not isinstance(execution_payload, dict):
+                        continue
+                    execution = PythonExecutionProvenance.model_validate_json(
+                        json.dumps(execution_payload)
+                    )
+                except (
+                    TypeError,
+                    ValidationError,
+                    ValueError,
+                    UnicodeError,
+                    RecursionError,
+                    OverflowError,
+                ):
+                    continue
+                if (
+                    execution.owner_storage_key != expected_owner_key
+                    or execution.thread_id != thread_id
+                ):
+                    continue
+                job_ids.add(execution.job_id)
+
+            for job_id in sorted(job_ids):
+                key = (identity.owner_user_id, job_id)
+                with self._acknowledgement_lock:
+                    if key in self._acknowledged_execution_jobs:
+                        continue
+                    try:
+                        self.execution_acknowledger.acknowledge(
+                            identity.owner_user_id,
+                            job_id,
+                        )
+                    except Exception:
+                        _LOGGER.warning(
+                            "Broker execution acknowledgement will be retried",
+                            extra={"job_id": job_id},
+                        )
+                        continue
+                    self._acknowledged_execution_jobs.add(key)
+        except Exception:
+            _LOGGER.warning(
+                "Unable to scan durable execution acknowledgements",
+                exc_info=True,
+            )
+            return
 
     def _snapshot(
         self,
@@ -2176,8 +2332,15 @@ class ReportAgentApiRuntime:
             raise ThreadAlreadyRunningError(thread_id)
         if self.history_store is not None:
             record = self.history_store.get(identity.owner_user_id, thread_id)
+            title_kwargs = {}
+            if (self.title_generator_factory is not None and
+                    "owner_user_id" in inspect.signature(self.title_generator_factory).parameters):
+                title_kwargs["owner_user_id"] = identity.owner_user_id
+            if (self.title_generator_factory is not None and
+                    "thread_id" in inspect.signature(self.title_generator_factory).parameters):
+                title_kwargs["thread_id"] = thread_id
             title_generator = (
-                self.title_generator_factory(thread.settings, provider_api_key or "")
+                self.title_generator_factory(thread.settings, provider_api_key or "", **title_kwargs)
                 if self.title_generator_factory is not None
                 else self.title_generator
             )
@@ -2650,6 +2813,21 @@ class ReportAgentApiRuntime:
         if self.history_store is not None:
             self.history_store.touch(identity.owner_user_id, thread_id)
 
+    def _conversation_cost(self, identity: RequestIdentity | str, thread_id: str) -> ConversationCost | None:
+        if self.conversation_cost_store is None:
+            return None
+        owner = (
+            identity.owner_user_id
+            if isinstance(identity, RequestIdentity)
+            else "local-user"
+        )
+        record = self.history_store.get(owner, thread_id) if self.history_store else None
+        started = self.conversation_cost_store.tracking_started_at
+        prior = record is not None and (started is None or record.created_at < started)
+        return ConversationCost.model_validate(self.conversation_cost_store.summary(
+            owner, thread_id, has_prior_usage=prior,
+        ))
+
     def state(
         self,
         identity: RequestIdentity | str,
@@ -2664,6 +2842,8 @@ class ReportAgentApiRuntime:
         else:
             thread_id = identity
         thread = self._thread(identity, thread_id)
+        if isinstance(identity, RequestIdentity):
+            self._acknowledge_durable_execution_artifacts(identity, thread_id)
         stored_profile = self.registered_models.get(thread.settings.model_name)
         model_label = (
             stored_profile.label if stored_profile is not None
@@ -2684,6 +2864,7 @@ class ReportAgentApiRuntime:
             if snapshot is not None:
                 return project_thread_state(
                     thread_id=thread_id,
+                    conversation_cost=self._conversation_cost(identity, thread_id),
                     snapshot=snapshot,
                     run_status=_idle_status(),
                     runtime_settings=thread.settings,
@@ -2704,6 +2885,7 @@ class ReportAgentApiRuntime:
                 )
             return project_thread_state(
                 thread_id=thread_id,
+                conversation_cost=self._conversation_cost(identity, thread_id),
                 snapshot=None,
                 run_status=_idle_status(),
                 runtime_settings=thread.settings,
@@ -2741,6 +2923,7 @@ class ReportAgentApiRuntime:
             run_status = runner.status(thread_id)
         projected = project_thread_state(
             thread_id=thread_id,
+            conversation_cost=self._conversation_cost(identity, thread_id),
             snapshot=snapshot,
             run_status=run_status,
             runtime_settings=thread.settings,
@@ -2777,6 +2960,7 @@ class ReportAgentApiRuntime:
             )
         return project_thread_state(
             thread_id=thread_id,
+            conversation_cost=self._conversation_cost(identity, thread_id),
             snapshot=snapshot,
             run_status=run_status,
             runtime_settings=thread.settings,
@@ -2939,48 +3123,193 @@ class ReportAgentApiRuntime:
             allow_current_pending_review=True,
         )
         provenance = dict(artifact.get("provenance") or {})
-        sql_id = str(provenance.get("sql_id") or "").strip()
-        sql_version = provenance.get("sql_version")
-        inline_sql = str(provenance.get("sql") or "").strip()
-        if not sql_id or not isinstance(sql_version, int):
+        dataset_version = int(artifact.get("version") or 1)
+        if (
+            provenance.get("language") == "python"
+            or "extraction_code_id" in provenance
+            or "extraction_code_version" in provenance
+        ):
+            return self._python_dataset_provenance(
+                identity, thread_id, dataset_id, dataset_version, provenance
+            )
+
+        raw_sql = provenance.get("sql", "")
+        if not isinstance(raw_sql, str):
+            raise ValueError("Dataset SQL provenance is invalid")
+        inline_sql = raw_sql.strip()
+        if "sql_id" not in provenance and "sql_version" not in provenance:
             if not inline_sql:
                 raise ValueError("Dataset SQL provenance is unavailable")
+            sql_artifact = ProvenanceArtifactIdentity(
+                id=f"legacy-{dataset_id}", kind="validated_sql", version=1
+            )
             return DatasetProvenance(
                 dataset_id=dataset_id,
-                dataset_version=int(artifact.get("version") or 1),
+                dataset_version=dataset_version,
+                language="sql",
+                code=raw_sql,
+                code_artifact=sql_artifact,
+                code_sha256=hashlib.sha256(raw_sql.encode("utf-8")).hexdigest(),
                 sql=inline_sql,
-                sql_artifact={
-                    "id": f"legacy-{dataset_id}",
-                    "kind": "validated_sql",
-                    "version": 1,
-                },
+                sql_artifact=sql_artifact,
                 sql_sha256=hashlib.sha256(inline_sql.encode("utf-8")).hexdigest(),
             )
 
-        sql_record = self._file_artifact(identity, thread_id, sql_id)
-        stored_sql = dict(sql_record.get("content") or {})
-        sql_content = dict(stored_sql.get("content") or {})
+        try:
+            sql_artifact = ProvenanceArtifactIdentity(
+                id=provenance.get("sql_id"),
+                version=provenance.get("sql_version"),
+                kind="validated_sql",
+            )
+            if sql_artifact.id != sql_artifact.id.strip():
+                raise ValueError("Dataset SQL provenance is invalid")
+            envelope = self._file_artifact(identity, thread_id, sql_artifact.id)
+            record = StoredArtifact.model_validate(envelope.get("content"), strict=True)
+        except ValidationError as exc:
+            raise ValueError("Dataset SQL provenance is invalid") from exc
+        exact_sql = record.content.get("sql")
         if (
-            sql_record.get("kind") != "validated_sql"
-            or stored_sql.get("kind") != "validated_sql"
-            or stored_sql.get("version") != sql_version
-            or stored_sql.get("status") != "approved"
-            or not isinstance(sql_content.get("sql"), str)
+            envelope.get("artifact_id") != sql_artifact.id
+            or envelope.get("kind") != sql_artifact.kind
+            or envelope.get("status") != "approved"
+            or record.id != sql_artifact.id
+            or record.version != sql_artifact.version
+            or record.kind != sql_artifact.kind
+            or record.status != "approved"
+            or not isinstance(exact_sql, str)
+            or not exact_sql.strip()
         ):
             raise ValueError("Dataset SQL provenance is invalid")
-        exact_sql = sql_content["sql"]
+        _validate_sql_plan_lineage(provenance, record)
         if inline_sql and inline_sql != exact_sql.strip():
             raise ValueError("Dataset SQL provenance does not match SQL artifact")
-        expected_hash = str(sql_content.get("sql_sha256") or "").strip()
         actual_hash = hashlib.sha256(exact_sql.encode("utf-8")).hexdigest()
-        if expected_hash and expected_hash != actual_hash:
+        if "sql_sha256" in record.content and record.content["sql_sha256"] != actual_hash:
             raise ValueError("SQL artifact content hash is invalid")
         return DatasetProvenance(
             dataset_id=dataset_id,
-            dataset_version=int(artifact.get("version") or 1),
+            dataset_version=dataset_version,
+            language="sql",
+            code=exact_sql,
+            code_artifact=sql_artifact,
+            code_sha256=actual_hash,
             sql=exact_sql,
-            sql_artifact={"id": sql_id, "kind": "validated_sql", "version": sql_version},
-            sql_sha256=expected_hash or actual_hash,
+            sql_artifact=sql_artifact,
+            sql_sha256=actual_hash,
+        )
+
+    def _python_dataset_provenance(
+        self,
+        identity: RequestIdentity | str,
+        thread_id: str,
+        dataset_id: str,
+        dataset_version: int,
+        provenance: dict[str, Any],
+    ) -> DatasetProvenance:
+        try:
+            code_ref = ProvenanceArtifactIdentity(
+                id=provenance.get("extraction_code_id"),
+                version=provenance.get("extraction_code_version"),
+                kind="extraction_code",
+            )
+            envelope = self._file_artifact(identity, thread_id, code_ref.id)
+            record = StoredArtifact.model_validate(envelope.get("content"), strict=True)
+        except ValidationError as exc:
+            raise ValueError("Dataset Python provenance is invalid") from exc
+        code = record.content.get("code")
+        language = record.content.get("language")
+        if (
+            envelope.get("artifact_id") != code_ref.id
+            or envelope.get("kind") != code_ref.kind
+            or envelope.get("status") != "approved"
+            or record.id != code_ref.id
+            or record.kind != code_ref.kind
+            or record.version != code_ref.version
+            or record.status != "approved"
+            or language != "python"
+            or provenance.get("language") != language
+            or not isinstance(code, str)
+            or not code.strip()
+        ):
+            raise ValueError("Dataset Python provenance is invalid")
+        owner = identity.owner_user_id if isinstance(identity, RequestIdentity) else "local-user"
+        if (
+            provenance.get("thread_id") != thread_id
+            or record.provenance.get("thread_id") != thread_id
+            or record.provenance.get("owner_key") != owner_storage_key(owner)
+        ):
+            raise KeyError(dataset_id)
+
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        execution = record.content.get("execution")
+        if (
+            record.content.get("code_sha256") != code_hash
+            or provenance.get("code_sha256") != code_hash
+            or not isinstance(execution, dict)
+            or execution.get("code_sha256") != code_hash
+        ):
+            raise ValueError("Dataset Python code hash is invalid")
+        source_evidence = provenance.get("nhanes_mcp")
+        artifact_evidence = record.content.get("nhanes_mcp")
+        output_hash = execution.get("output_sha256")
+        if (
+            provenance.get("source") != "nhanes_mcp"
+            or not isinstance(source_evidence, dict)
+            or not isinstance(artifact_evidence, dict)
+            or source_evidence != artifact_evidence
+            or source_evidence.get("execution") != execution
+            or not isinstance(output_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", output_hash)
+        ):
+            raise ValueError("Dataset Python execution receipt does not match the dataset")
+
+        try:
+            plan_ref = ProvenanceArtifactIdentity(
+                id=provenance.get("plan_id"),
+                version=provenance.get("plan_version"),
+                kind="dataset_plan",
+            )
+            plan_envelope = self._file_artifact(identity, thread_id, plan_ref.id)
+            plan = StoredArtifact.model_validate(plan_envelope.get("content"), strict=True)
+        except ValidationError as exc:
+            raise ValueError("Dataset Python plan lineage is invalid") from exc
+        study_id = provenance.get("study_id")
+        plan_lineage = record.provenance.get("plan")
+        if (
+            plan_envelope.get("artifact_id") != plan_ref.id
+            or plan_envelope.get("kind") != plan_ref.kind
+            or plan_envelope.get("status") != plan.status
+            or plan.id != plan_ref.id
+            or plan.kind != plan_ref.kind
+            or plan.version != plan_ref.version
+            or plan.status not in {"approved", "superseded"}
+            or plan.provenance.get("thread_id", thread_id) != thread_id
+            or not isinstance(study_id, str)
+            or not study_id
+            or record.provenance.get("study_id") != study_id
+            or plan.provenance.get("study_id") != study_id
+            or plan.content.get("study_id") != study_id
+            or not isinstance(plan_lineage, dict)
+            or not _matches_versioned_identity(
+                plan_lineage.get("id"), plan_lineage.get("version"), plan_ref
+            )
+            or any(
+                not _matches_versioned_identity(
+                    source.get("plan_id"), source.get("plan_version"), plan_ref
+                )
+                for source in (record.content, source_evidence, artifact_evidence)
+            )
+            or record.content.get("plan_content_sha256")
+            != _canonical_content_sha256(plan.content)
+        ):
+            raise ValueError("Dataset Python plan lineage is invalid")
+        return DatasetProvenance(
+            dataset_id=dataset_id,
+            dataset_version=dataset_version,
+            language=language,
+            code=code,
+            code_artifact=code_ref,
+            code_sha256=code_hash,
         )
 
     def analysis_result(
@@ -3117,6 +3446,8 @@ class ReportAgentApiRuntime:
             self._thread(identity, thread_id)
             return self.create_thread(identity)
         return self.create_thread()
+
+
 
     def export_thread(
         self,
@@ -3437,6 +3768,7 @@ def project_thread_state(
     embedding_startup_status: EmbeddingStartupStatus | None = None,
     model_provider: str | None = None,
     served_model_id: str | None = None,
+    conversation_cost: ConversationCost | None = None,
 ) -> ApiThreadState:
     values = _projection_values(snapshot)
     snapshot_next = list(getattr(snapshot, "next", None) or [])
@@ -3444,6 +3776,7 @@ def project_thread_state(
     artifacts = dict(values.get("artifacts") or {})
     status = RunStatus(
         state=run_status.get("state", "idle"),
+        analysis_phase=run_status.get("analysis_phase") if run_status.get("state") == "running" else None,
         steps=int(run_status.get("steps", 0) or 0),
         error=run_status.get("error"),
         error_code=run_status.get("error_code"),
@@ -3506,12 +3839,15 @@ def project_thread_state(
         and not _has_blocking_interrupt(snapshot)
     ):
         status.state = "done"
+    tracking_versions = {record.get("schema_version") for record in tool_executions or []}
+    tracking_version = next(iter(tracking_versions)) if len(tracking_versions) == 1 else "tool-execution-v1" if not tracking_versions else None
     return ApiThreadState(
         thread_id=thread_id,
+        conversation_cost=conversation_cost,
         run=status,
         conversation=_conversation(values),
         activity_runs=list(activity_runs or []),
-        tool_tracking_version="tool-execution-v1" if tool_executions is not None else None,
+        tool_tracking_version=tracking_version if tool_executions is not None else None,
         tool_executions=list(tool_executions or []),
         active_interrupt=interrupt,
         datasets=_datasets(values),

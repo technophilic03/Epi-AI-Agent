@@ -122,6 +122,9 @@ class MarkdownStudyDesign:
         return self._resolved_embedding_route().create_embedding_function()
 
     def _open_client(self):
+        # PersistentClient would create an empty store when the index is absent.
+        if not (self.chroma_path / "chroma.sqlite3").is_file():
+            raise FileNotFoundError(self.chroma_path)
         return chromadb.PersistentClient(path=str(self.chroma_path))
 
     def _local_sections(self) -> tuple[StudyDesignHit, ...]:
@@ -350,6 +353,13 @@ class MarkdownStudyDesign:
                     route.unavailable_reason_code
                     or "EMBEDDING_CONFIGURATION_UNAVAILABLE"
                 ),
+            )
+        if route.model != self.embedding_model:
+            return self._lexical_outcome(
+                normalized_query,
+                limit=limit,
+                route=route,
+                reason_code="EMBEDDING_INDEX_INCOMPATIBLE",
             )
         try:
             collection = self._open_client().get_collection(

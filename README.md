@@ -42,13 +42,16 @@ Install a study package to ask questions about its data. For example, use the
 RePORT India Synthetic package:
 
 ```bash
-python study_installer.py --study report-india-synthetic-0.5.0.tar.gz
+python study_installer.py --study report-india-synthetic-0.4.0.tar.gz
 ```
 
 The installer asks where to store study packages. Install other studies with
 the same command and their archive paths, then restart the app.
-For NHANES analyses, use package version 0.4.0 with Cohere or version
-0.3.1 with OpenAI.
+NHANES uses public CDC data through the bundled MCP integration. Set
+`EPI_NHANES_MCP_ONLY=1` and `EPI_NHANES_MCP_CYCLES=all` in `.env`; no
+local NHANES package or SQL database is needed. When a data request omits
+the survey cycle, the agent asks you to choose one before discovery or planning.
+An explicit choice is retained for revisions.
 
 ## Model providers
 
@@ -71,7 +74,7 @@ You need at least one API key or a local vLLM server to start the application.
 ## Semantic search
 
 The default profile uses OpenAI text-embedding-3-large and `OPENAI_API_KEY`.
-For semantic search with NHANES 0.4.0 and RePORT India Synthetic 0.5.0, set
+If you separately install RePORT India Synthetic 0.5.0, set
 `BEDROCK_API_KEY` (or `AWS_BEARER_TOKEN_BEDROCK`) and select the Cohere profile
 in `.env` before restarting the app.
 
@@ -93,3 +96,8 @@ Analysis results are staged for your review.
 To add a Python package, update `requirements.txt`, stop the app, and run
 `uv pip install -r requirements.txt` before restarting. See
 [the execution policy](tools/python_execution_policy.md) for details.
+
+## Feedback
+
+Use the Feedback button to save a support request locally. Export saved requests
+with `python scripts/export_feedback.py --db <runtime-root>/feedback.sqlite3`.

@@ -68,8 +68,15 @@ def _page(
         position = 0
         for probe in page["probes"]:
             hits = probe["hits"]
+            table_total = sum("field_ref" not in hit for hit in hits)
+            probe["retrieved_totals"] = {
+                "hits": len(hits),
+                "table_hits": table_total,
+                "column_hits": len(hits) - table_total,
+            }
             probe["hits"] = hits[max(0, start - position) : max(0, end - position)]
             probe["returned_count"] = len(probe["hits"])
+            probe["hits_not_on_page"] = len(hits) - probe["returned_count"]
             probe["table_hits"] = sum(
                 "field_ref" not in hit for hit in probe["hits"]
             )
@@ -87,6 +94,7 @@ def _page(
             })
             position += len(hits)
         page["offset"] = start
+        page["remaining_retrieved_hits"] = total - end
     continuation = _continuation(payload, reference, end, total)
     page.update(
         returned_count=end - start,
@@ -145,6 +153,8 @@ def _definition_part(
                 "is_last": is_last,
             },
         )
+        if "probes" in page:
+            page["remaining_retrieved_hits"] = len(items) - offset - int(is_last)
         return _result(page, reference)
 
     # The last part drops its continuation, so it can fit even if a shorter

@@ -42,6 +42,8 @@ def resolve_quality_report(
             and content.dataset_version == dataset.version
             and content.plan_id == provenance.get("plan_id")
             and content.plan_version == provenance.get("plan_version")
+            and content.extraction_code_id == provenance.get("extraction_code_id")
+            and content.extraction_code_version == provenance.get("extraction_code_version")
             and content.sql_id == provenance.get("sql_id")
             and content.sql_version == provenance.get("sql_version")
             and report.provenance.get("study_id") == provenance.get("study_id")

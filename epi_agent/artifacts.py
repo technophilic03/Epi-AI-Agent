@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 import re
 from typing import Any, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
+from utils.dataset_artifacts import execution_lineage_key, persistence_lineage_keys
 from epi_agent.dataset_reuse import dataset_storage_content
-from epi_agent.protocol import ArtifactRef
+from epi_agent.protocol import ArtifactRef, ToolContext, ToolExecutionError
 from epi_agent.tool_tracking import observe_artifact_read
 from graph.conversation_events import store_thread_artifact
 
@@ -149,22 +151,57 @@ class PlanRelationshipKeyPair(BaseModel):
     right_column: str = Field(min_length=1)
 
 
+def _reject_unexpected_join_fields(paths: list[str]) -> None:
+    raise ToolExecutionError(
+        "NHANES_PLAN_UNSUPPORTED", "NHANES joins support only documented SEQN endpoints.",
+        recoverable=True,
+        details={
+            "issues": [{"path": path, "repair": "Unsupported field in a documented SEQN endpoint."} for path in paths],
+            "instruction": "Preserve the requested join conditions. Use dbrag-save_dataset_plan only if a supported "
+                           "construct expresses them exactly. Otherwise clarify the semantics or explain the limitation.",
+        },
+    )
+
+
 class PlanOperation(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str = Field(
         min_length=1,
-        description="Operation type, such as select, filter, or join.",
+        description='Operation type, such as select, filter, or join. Use the literal "join" for an executable join.',
     )
-    description: str = ""
-    join_type: str | None = None
-    source: str | None = None
-    left_table: str | None = None
-    right_table: str | None = None
-    key_pairs: list[PlanRelationshipKeyPair] = Field(default_factory=list)
-    field_refs: list[PlanFieldReference] = Field(default_factory=list)
+    description: str = Field(default="", description="Optional human-readable explanation of the operation.")
+    join_type: str | None = Field(default=None, description="For joins, specify left or inner participant/row retention.")
+    source: str | None = Field(default=None, description="Exact plan source ID for the operation and its join keys.")
+    left_table: str | None = Field(default=None, description="Joined table on the left. Pooled NHANES uses a logical table name.")
+    right_table: str | None = Field(default=None, description="Table to join on the right. Pooled NHANES uses a logical table name.")
+    key_pairs: list[PlanRelationshipKeyPair] = Field(
+        default_factory=list, description="Exact left_column/right_column pairs. NHANES uses one SEQN-to-SEQN pair."
+    )
+    field_refs: list[PlanFieldReference] = Field(
+        default_factory=list, description="Supporting field references. Optional NHANES join references identify SEQN on either endpoint."
+    )
     relationship_artifact_id: str | None = None
     relationship_artifact_version: int | None = Field(default=None, ge=1)
+
+    # Retain paths, never values, until the enclosing plan identifies the provider.
+    # Private attributes do not change the historical SQL artifact representation.
+    _unknown_join_fields: tuple[str, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def capture_join_fields(cls, value: Any, handler, info: ValidationInfo):
+        op = handler(value)
+        if isinstance(value, dict):
+            paths = []
+            for name, model in (("key_pairs", PlanRelationshipKeyPair), ("field_refs", PlanFieldReference)):
+                for position, ref in enumerate(value.get(name) or []):
+                    if isinstance(ref, dict):
+                        paths.extend(f"{name}[{position}].{key}" for key in ref if key not in model.model_fields)
+            op._unknown_join_fields = tuple(paths)
+        if info.field_name is None and (op.source or "").startswith("blackswan-") and op._unknown_join_fields:
+            _reject_unexpected_join_fields(list(op._unknown_join_fields))
+        return op
 
     @field_validator("join_type", mode="before")
     @classmethod
@@ -180,7 +217,36 @@ class PlanOperation(BaseModel):
         }.get(normalized, normalized or None)
 
 
+class NhanesTableMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    table: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,39}$")
+    columns: dict[str, str]
+    compatibility: str = Field(min_length=1, max_length=1200, description="Reviewed compatibility of definitions, units and coded values.")
+
+
+class NhanesCycleMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cycle: str
+    tables: dict[str, NhanesTableMapping]
+
+
+class NhanesPoolDerivation(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    kind: Literal["scaled_weight", "cycle_stratum"]
+    input_column: str = Field(description="Reviewed original output retained in the dataset.")
+    output_column: str
+    factors: dict[str, float] = Field(default_factory=dict, description="Positive, explicit multiplier per release for a scaled weight.")
+
+
 class DatasetPlan(BaseModel):
+    cycle_mappings: list[NhanesCycleMapping] = Field(default_factory=list, exclude_if=lambda v: not v,
+        description=(
+            "Ordered releases of nhanes-multi-cycle. Each maps logical tables/fields to inspected physical inputs. "
+            "CYCLE is generated from the approved release and always returned in pooled output. Exclude it from mappings."
+        ))
+    pool_derivations: list[NhanesPoolDerivation] = Field(default_factory=list, exclude_if=lambda v: not v)
+    source_codebooks: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value,
+        description="Server-generated immutable CDC codebook references for Black Swan plans. Omit when proposing a plan.")
     study_id: str = Field(min_length=1)
     goal: str
     row_definition: str = ""
@@ -193,7 +259,8 @@ class DatasetPlan(BaseModel):
     required_fields: list[PlanField] = Field(
         default_factory=list,
         description=(
-            "Canonical output identifiers for the requested observational unit."
+            "Canonical output identifiers for the requested observational unit. "
+            "For NHANES MCP use only the anchor SEQN. Omit generated CYCLE from pooled plan inputs."
         ),
     )
     operations: list[PlanOperation] = Field(
@@ -201,7 +268,9 @@ class DatasetPlan(BaseModel):
         description=(
             "Structured runtime operations. Plans selecting multiple tables "
             "must provide a connected set of explicit, evidence-backed join "
-            "operations, with both endpoint keys included in plan fields."
+            "operations and declare endpoint keys in key_pairs. In SQL study plans "
+            "include both endpoint keys in plan fields. For NHANES include only the "
+            "anchor SEQN in required_fields and keep join keys out of concept outputs."
         ),
     )
     filters: list[PlanFilter] = Field(
@@ -216,6 +285,26 @@ class DatasetPlan(BaseModel):
     reductions: list[PlanReduction] = Field(default_factory=list)
     unresolved: list[dict[str, str]] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def check_join_references(self, info: ValidationInfo):
+        paths = [f"operations[{i}].{path}" for i, op in enumerate(self.operations) for path in op._unknown_join_fields]
+        if not paths:
+            return self
+        from epi_agent.nhanes_mcp.provider import source_for_plan
+
+        if isinstance(info.context, ToolContext):
+            study = info.context.studies.get(self.study_id)
+            nhanes = study and source_for_plan(study, self)
+        else:
+            # Direct construction/replay has the declared provider identities only.
+            from epi_agent.db_rag.tools import _plan_reference_keys
+            nhanes = (self.cycle_mappings or self.source_codebooks
+                      or any(s.startswith("blackswan-") for s, _, _ in _plan_reference_keys(self))
+                      or any((op.source or "").startswith("blackswan-") for op in self.operations))
+        if nhanes:
+            _reject_unexpected_join_fields(paths)
+        return self
+
     @field_validator("study_id")
     @classmethod
     def normalize_study_id(cls, value: str) -> str:
@@ -223,6 +312,14 @@ class DatasetPlan(BaseModel):
         if not normalized:
             raise ValueError("study_id must not be blank")
         return normalized
+
+
+def is_plan_review_revision_reference(stored: StoredArtifact) -> bool:
+    """Identify the reference draft left by semantic plan-review feedback."""
+    return (
+        stored.provenance.get("producer") == "dbrag-request_dataset_plan_review"
+        and stored.provenance.get("review_action") == "revise"
+    )
 
 
 def dataset_plan_from_artifact(stored: StoredArtifact) -> DatasetPlan:
@@ -246,6 +343,124 @@ def dataset_plan_from_artifact(stored: StoredArtifact) -> DatasetPlan:
     if not content_study_id:
         content["study_id"] = provenance_study_id
     return DatasetPlan.model_validate(content)
+
+
+def _valid_artifact_identity(artifact_id: Any, version: Any) -> bool:
+    return isinstance(artifact_id, str) and bool(artifact_id.strip()) and type(version) is int and version >= 1
+
+
+def _matches_reference(content: dict[str, Any], ref: ArtifactRef, *, allow_missing: bool = False) -> bool:
+    expected = {"id": ref.id, "kind": ref.kind, "version": ref.version}
+    return all((allow_missing and key not in content) or
+               (type(content.get(key)) is type(value) and content[key] == value)
+               for key, value in expected.items())
+
+
+def _matches_file_reference(envelope: Any, ref: ArtifactRef, status: str, *, allow_missing: bool = False) -> bool:
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("content"), dict):
+        return False
+    header = {"artifact_id": ref.id, "kind": ref.kind, "status": status}
+    if "version" in envelope:
+        header["version"] = ref.version
+    return (_matches_reference(envelope["content"], ref)
+            and all((allow_missing and key not in envelope) or
+                    (type(envelope.get(key)) is type(value) and envelope[key] == value)
+                    for key, value in header.items()))
+
+
+def _same_fields(first: dict[str, Any], second: dict[str, Any], keys: tuple[str, ...]) -> bool:
+    return all((key in first) == (key in second) and type(first.get(key)) is type(second.get(key))
+               and first.get(key) == second.get(key) for key in keys)
+
+
+def matches_artifact_identity(record: Any, artifact_id: str, version: int) -> bool:
+    return (isinstance(record, dict) and set(record) == {"id", "version"}
+            and _valid_artifact_identity(artifact_id, version)
+            and _same_fields(record, {"id": artifact_id, "version": version}, ("id", "version")))
+
+
+def has_python_execution_reference(lineage: Any) -> bool:
+    return isinstance(lineage, dict) and (
+        lineage.get("extraction_code_id") is not None or lineage.get("extraction_code_version") is not None
+    )
+
+
+def _requires_nhanes_execution(dataset: StoredArtifact) -> bool:
+    return any(
+        isinstance(lineage, dict) and (
+            lineage.get("source") == "nhanes_mcp" or bool(lineage.get("nhanes_mcp"))
+            or has_python_execution_reference(lineage)
+        )
+        for lineage in (dataset.provenance, dataset.content.get("provenance"))
+    )
+
+
+def _require_python_subset_identity(dataset: StoredArtifact, ref: ArtifactRef) -> None:
+    if (ref.kind != "subset" or not _valid_artifact_identity(ref.id, ref.version)
+            or (dataset.id, dataset.kind, dataset.version) != (ref.id, ref.kind, ref.version)
+            or not _matches_reference(dataset.content, ref)
+            or (dataset.status == "pending_review" and dataset.content.get("status") != dataset.status)):
+        raise ValueError("Replacement subset has inconsistent stored identity.")
+
+
+def _nhanes_dataset_execution(dataset: StoredArtifact) -> Literal["extraction_code", "sql"]:
+    """Classify one complete execution after comparing the stored lineage representations."""
+    inner = dataset.content.get("provenance")
+    outer = dataset.provenance
+    if not isinstance(inner, dict):
+        raise ValueError("NHANES dataset lacks stored execution provenance.")
+    keys = ("study_id", "thread_id", "owner_key", "plan_id", "plan_version", "predecessor_dataset_id",
+            "predecessor_dataset_version", "extraction_code_id", "extraction_code_version", "sql_id", "sql_version",
+            "language", "code_sha256", "sql_candidate_artifact_id", "selection_artifact_id")
+    if not _same_fields(inner, outer, keys):
+        raise ValueError("Replacement subset has inconsistent stored scope or lineage.")
+    if not _valid_artifact_identity(inner.get("plan_id"), inner.get("plan_version")):
+        raise ValueError("Replacement subset lacks an exact plan reference.")
+    has_python = has_python_execution_reference(inner)
+    has_sql = inner.get("sql_id") is not None or inner.get("sql_version") is not None
+    if has_python == has_sql:
+        raise ValueError("Replacement subset must identify exactly one Python or SQL execution.")
+    execution = "extraction_code" if has_python else "sql"
+    if not _valid_artifact_identity(inner.get(execution + "_id"), inner.get(execution + "_version")):
+        raise ValueError("Replacement subset has an incomplete execution reference.")
+    if ((has_sql and ("code_sha256" in inner or inner.get("language", "sql") != "sql"))
+            or (has_python and ("sql_candidate_artifact_id" in inner or inner.get("language", "python") != "python"))):
+        raise ValueError("Replacement subset metadata conflicts with its execution language.")
+    return execution
+
+
+def nhanes_subset_execution(dataset: StoredArtifact, ref: ArtifactRef) -> Literal["extraction_code", "sql"]:
+    _require_python_subset_identity(dataset, ref)
+    return _nhanes_dataset_execution(dataset)
+
+
+NHANES_REVIEW_EXECUTION_FIELDS = (
+    "plan_id", "plan_version", "extraction_code_id", "extraction_code_version", "sql_id", "sql_version",
+)
+
+
+def python_review_evidence_matches(
+    predecessor: StoredArtifact, feedback: StoredArtifact, *, dataset_id: str, dataset_version: int,
+    plan_id: str, plan_version: int, study_id: str, thread_id: str,
+) -> bool:
+    """Check the same subset, scope and execution edge followed by Python approval."""
+    try:
+        nhanes_subset_execution(predecessor, ArtifactRef(id=dataset_id, kind="subset", version=dataset_version))
+    except ValueError:
+        return False
+    scope = {"study_id": study_id, "thread_id": thread_id}
+    expected = {**scope, "plan_id": plan_id, "plan_version": plan_version}
+    text = feedback.content.get("feedback")
+    return (
+        isinstance(text, str) and bool(text.strip())
+        and _same_fields(predecessor.provenance, expected, tuple(expected))
+        and _same_fields(predecessor.provenance, feedback.content, NHANES_REVIEW_EXECUTION_FIELDS)
+        and _same_fields(feedback.provenance, scope, tuple(scope))
+        and _same_fields(feedback.content, {"dataset_id": dataset_id, "dataset_version": dataset_version},
+                         ("dataset_id", "dataset_version"))
+        and matches_artifact_identity(feedback.provenance.get("dataset"), dataset_id, dataset_version)
+    )
+
 
 class StateArtifactStore:
     """Versioned artifact adapter backed by the parent state's artifact envelope."""
@@ -278,10 +493,14 @@ class StateArtifactStore:
             if isinstance(item, dict) and item.get("id")
         }
 
+    def _file_registration(self, artifact_id: str) -> dict[str, Any] | None:
+        record = (self._artifacts.get("files") or {}).get(artifact_id)
+        return record if isinstance(record, dict) and isinstance(record.get("content"), dict) else None
+
     def require(self, reference: ArtifactRef | str) -> StoredArtifact:
         artifact_id = reference.id if isinstance(reference, ArtifactRef) else reference
-        record = dict(self._artifacts.get("files") or {}).get(artifact_id)
-        if isinstance(record, dict) and isinstance(record.get("content"), dict):
+        record = self._file_registration(artifact_id)
+        if record is not None:
             artifact = StoredArtifact.model_validate(record["content"])
         else:
             dataset = dict(self._artifacts.get("datasets") or {}).get(artifact_id)
@@ -353,6 +572,8 @@ class StateArtifactStore:
                 )
             version = prior.version + 1
             artifact_provenance["supersedes"] = prior.id
+            if prior.provenance.get("nhanes_revision_feedback"):
+                artifact_provenance["nhanes_revision_feedback"] = deepcopy(prior.provenance["nhanes_revision_feedback"])
             self._replace_stored_artifact(prior.model_copy(update={"status": "superseded"}))
 
         stored = StoredArtifact(
@@ -412,6 +633,33 @@ class StateArtifactStore:
         stored = stored.model_copy(update={"id": artifact_id})
         self._artifacts["files"][artifact_id]["content"] = stored.model_dump(mode="json")
         return ArtifactRef(id=artifact_id, kind=stored.kind, version=stored.version)
+
+    def restore_nhanes_sql(self, envelope: dict[str, Any], *, plan: StoredArtifact, thread_id: str, sql: str) -> StoredArtifact:
+        """Rehydrate the exact server-issued SQL reference after an interrupted checkpoint."""
+        return self.restore_nhanes_execution(envelope, plan=plan, thread_id=thread_id, code=sql, kind="validated_sql")
+
+    def restore_nhanes_execution(self, envelope, *, plan, thread_id, code, kind):
+        """Restore only the exact private execution record for this approved plan."""
+        entry = StoredArtifact.model_validate(envelope.get("content"))
+        is_python = kind == "extraction_code"
+        key = "code" if is_python else "sql"
+        if not (
+            kind in {"extraction_code", "validated_sql"} and entry.id and envelope.get("artifact_id") == entry.id
+            and entry.kind == envelope.get("kind") == kind
+            and entry.status == envelope.get("status") == "approved" and entry.version == 1
+            and entry.provenance.get("thread_id") == thread_id and entry.provenance.get("study_id") == plan.provenance.get("study_id")
+            and entry.content.get("origin") == "nhanes_mcp_reviewed_plan" and entry.content.get(key) == code
+            and entry.content.get(key + "_sha256") == hashlib.sha256(code.encode()).hexdigest()
+            and (not is_python or entry.content.get("language") == "python")
+            and entry.content.get("plan_id") == plan.id and entry.content.get("plan_version") == plan.version
+            and plan.status == "approved" and entry.content.get("nhanes_mcp", {}).get("codebooks") == plan.content.get("source_codebooks")
+        ):
+            raise ValueError("Stored NHANES transformation receipt does not match the approved plan")
+        files = self._artifacts.setdefault("files", {})
+        if entry.id in self._artifacts.get("datasets", {}) or (entry.id in files and files[entry.id] != envelope):
+            raise ValueError("Stored transformation reference collides with existing thread state")
+        files[entry.id] = deepcopy(envelope)
+        return entry
 
     def save_dataset(self, artifact: dict[str, Any], *, make_active: bool = False) -> ArtifactRef:
         """Keep dataset records in the existing datasets collection."""
@@ -475,6 +723,8 @@ class StateArtifactStore:
             or feedback_content.get("dataset_version") != predecessor.version
             or feedback_content.get("plan_id") != plan.id
             or feedback_content.get("plan_version") != plan.version
+            or feedback_content.get("extraction_code_id") != predecessor_provenance.get("extraction_code_id")
+            or feedback_content.get("extraction_code_version") != predecessor_provenance.get("extraction_code_version")
             or feedback_content.get("sql_id")
             != predecessor_provenance.get("sql_id")
             or feedback_content.get("sql_version")
@@ -504,18 +754,19 @@ class StateArtifactStore:
 
         transaction = StateArtifactStore(self._artifacts)
         replacement_ref = transaction.save_dataset(record, make_active=False)
-        transaction.transition_artifact_status(
-            predecessor_ref,
-            expected_status="pending_review",
-            status="superseded",
-            provenance={
-                **deepcopy(dict(provenance or {})),
-                "feedback_event_id": feedback.id,
-                "feedback_event_version": feedback.version,
-                "replacement_dataset_id": replacement_ref.id,
-                "replacement_dataset_version": replacement_ref.version,
-            },
-        )
+        if not replacement_provenance.get("extraction_code_id"):
+            transaction.transition_artifact_status(
+                predecessor_ref,
+                expected_status="pending_review",
+                status="superseded",
+                provenance={
+                    **deepcopy(dict(provenance or {})),
+                    "feedback_event_id": feedback.id,
+                    "feedback_event_version": feedback.version,
+                    "replacement_dataset_id": replacement_ref.id,
+                    "replacement_dataset_version": replacement_ref.version,
+                },
+            )
         self._artifacts = transaction.snapshot()
         return replacement_ref
 
@@ -538,21 +789,6 @@ class StateArtifactStore:
         final_paths = dict(record.get("expected_final_paths") or {})
         staging_paths = dict(record.get("expected_staging_paths") or {})
         replacement = record.get("replacement")
-        required_lineage = {
-            "study_id",
-            "approved_selected_columns",
-            "approved_selected_tables",
-            "expected_output_aliases",
-            "plan_content_sha256",
-            "thread_id",
-            "plan_id",
-            "plan_version",
-            "sql_content_sha256",
-            "sql_id",
-            "sql_version",
-            "predecessor_dataset_id",
-            "predecessor_dataset_version",
-        }
         path_keys = {"path", "schema_path", "metadata_path"}
         allowed_keys = {
             "dataset_id",
@@ -574,7 +810,7 @@ class StateArtifactStore:
             not dataset_id
             or record.get("state") != "begun"
             or not set(record).issubset(allowed_keys)
-            or set(lineage) != required_lineage
+            or set(lineage) != persistence_lineage_keys(lineage)
             or not str(lineage.get("study_id") or "").strip()
             or not re.fullmatch(
                 r"[0-9a-f]{64}",
@@ -582,7 +818,7 @@ class StateArtifactStore:
             )
             or not re.fullmatch(
                 r"[0-9a-f]{64}",
-                str(lineage.get("sql_content_sha256") or ""),
+                str(lineage.get(execution_lineage_key(lineage) + "_content_sha256") or ""),
             )
             or not isinstance(lineage.get("expected_output_aliases"), list)
             or not all(
@@ -808,6 +1044,107 @@ class StateArtifactStore:
         self._artifacts = transaction.snapshot()
         return reference
 
+    def _unambiguous_file_registration(self, artifact_id: str) -> dict[str, Any] | None:
+        envelope = self._file_registration(artifact_id)
+        if envelope is not None and isinstance((self._artifacts.get("datasets") or {}).get(artifact_id), dict):
+            raise ValueError("Artifact has both a file registration and a native dataset registration.")
+        return envelope
+
+    def require_nhanes_reference(self, ref: ArtifactRef) -> StoredArtifact:
+        """Bind a private NHANES lookup key to the raw stored identity before use."""
+        if not _valid_artifact_identity(ref.id, ref.version):
+            raise ValueError("NHANES requires an exact artifact ID and version.")
+        envelope = self._unambiguous_file_registration(ref.id)
+        artifact = self.require(ref)
+        if envelope is not None and not _matches_file_reference(envelope, ref, artifact.status):
+            raise ValueError("NHANES artifact envelope does not match its reference.")
+        if artifact.id != ref.id or (ref.kind == "subset" and not _matches_reference(artifact.content, ref)):
+            raise ValueError("NHANES stored artifact does not match its reference.")
+        return artifact
+
+    def dataset_for_review(
+        self, dataset_id: str, version: int, *, kind: str | None = None,
+    ) -> tuple[StoredArtifact, Literal["extraction_code", "sql"] | None]:
+        """Bind the caller's ID first, including registries with legacy identity defaults."""
+        if not _valid_artifact_identity(dataset_id, version):
+            raise ValueError("Dataset review requires an exact ID and version.")
+        envelope = self._unambiguous_file_registration(dataset_id)
+        dataset = self.require(dataset_id)
+        ref = ArtifactRef(id=dataset_id, kind=kind if kind is not None else dataset.kind, version=version)
+        if ((dataset.id, dataset.kind, dataset.version) != (ref.id, ref.kind, ref.version)
+                or not _matches_reference(dataset.content, ref, allow_missing=True)):
+            raise ValueError("Stored dataset does not match the requested reference.")
+        if envelope is not None and not _matches_file_reference(envelope, ref, dataset.status, allow_missing=True):
+            raise ValueError("Stored dataset envelope does not match the requested reference.")
+        if not _requires_nhanes_execution(dataset):
+            return dataset, None
+        execution = _nhanes_dataset_execution(dataset)
+        if execution == "extraction_code":
+            dataset = self.require_nhanes_reference(ref)
+            _require_python_subset_identity(dataset, ref)
+        return dataset, execution
+
+
+    def _nhanes_predecessor(self, lineage: dict[str, Any]) -> StoredArtifact | None:
+        """Resolve one direct or plan-feedback edge in the private artifact store."""
+        plan = self.require_nhanes_reference(ArtifactRef(id=lineage["plan_id"], kind="dataset_plan", version=lineage["plan_version"]))
+        if (plan.provenance.get("study_id") != lineage["study_id"]
+                or plan.content.get("study_id", lineage["study_id"]) != lineage["study_id"]
+                or plan.provenance.get("thread_id", lineage["thread_id"]) != lineage["thread_id"]):
+            raise ValueError("Replacement plan belongs to a different study or thread.")
+        # Same-plan extraction retries carry a direct dataset reference. A
+        # semantic revision carries the feedback on its newly approved plan.
+        predecessor_id = lineage.get("predecessor_dataset_id")
+        feedback = None
+        if "predecessor_dataset_id" in lineage or "predecessor_dataset_version" in lineage:
+            version = lineage["predecessor_dataset_version"]
+        elif "nhanes_revision_feedback" in plan.provenance:
+            revision = plan.provenance["nhanes_revision_feedback"]
+            if not isinstance(revision, dict) or set(revision) != {"id", "version"}:
+                raise ValueError("Revision plan lacks an exact feedback reference.")
+            feedback = self.require_nhanes_reference(ArtifactRef(kind="dataset_review_feedback", **revision))
+            if (feedback.status != "active" or feedback.content.get("action") != "revise"
+                    or feedback.provenance.get("thread_id") != lineage["thread_id"]):
+                raise ValueError("Revision feedback no longer matches the prepared dataset.")
+            predecessor_id = feedback.content["dataset_id"]
+            version = feedback.content["dataset_version"]
+            reviewed = feedback.provenance.get("dataset")
+            if (not isinstance(reviewed, dict) or reviewed.get("id") != predecessor_id
+                    or type(reviewed.get("version")) is not int or reviewed["version"] != version):
+                raise ValueError("Revision feedback identifies a different reviewed dataset.")
+        else:
+            return None
+        ref = ArtifactRef(id=predecessor_id, kind="subset", version=version)
+        old = self.require_nhanes_reference(ref)
+        if old.provenance.get("study_id") != lineage["study_id"]:
+            raise ValueError("Replacement predecessor does not match the requested dataset and study.")
+        if old.provenance.get("thread_id") != lineage["thread_id"]:
+            raise ValueError("Replacement predecessor belongs to another thread.")
+        if feedback is None:
+            if (old.provenance.get("plan_id"), old.provenance.get("plan_version")) != (plan.id, plan.version):
+                raise ValueError("Replacement predecessor belongs to a different plan.")
+        else:
+            if (old.provenance.get("study_id") != feedback.provenance.get("study_id")
+                    or not _same_fields(old.provenance, feedback.content, NHANES_REVIEW_EXECUTION_FIELDS)):
+                raise ValueError("Revision feedback and predecessor have different extraction lineage.")
+        return old
+
+    def nhanes_pending_ancestors(self, lineage: dict[str, Any]) -> tuple[ArtifactRef, ...]:
+        """Read the exact pending subsets a Python dataset approval would supersede."""
+        ancestors = []
+        seen = set()
+        while old := self._nhanes_predecessor(lineage):
+            if old.id in seen or old.status != "pending_review":
+                raise ValueError("Replacement ancestry requires distinct pending datasets.")
+            ref = ArtifactRef(id=old.id, kind=old.kind, version=old.version)
+            execution = nhanes_subset_execution(old, ref)
+            ancestors.append(ref)
+            seen.add(old.id)
+            if execution == "sql":
+                break
+            lineage = old.provenance
+        return tuple(ancestors)
+
     def activate_dataset(
         self,
         reference: ArtifactRef,
@@ -815,13 +1152,20 @@ class StateArtifactStore:
         expected_status: ArtifactStatus = "pending_review",
         provenance: dict[str, Any] | None = None,
     ) -> ArtifactRef:
-        self.transition_artifact_status(
-            reference,
-            expected_status=expected_status,
-            status="active",
-            provenance=provenance,
-        )
-        self._artifacts["active_dataset_id"] = reference.id
+        transaction = StateArtifactStore(self._artifacts)
+        dataset, execution = transaction.dataset_for_review(reference.id, reference.version, kind=reference.kind)
+        replacement = reference
+        ancestors = transaction.nhanes_pending_ancestors(dataset.provenance) if execution == "extraction_code" else ()
+        for predecessor in ancestors:
+            transaction.transition_artifact_status(
+                predecessor, expected_status="pending_review", status="superseded",
+                provenance={**dict(provenance or {}), "replacement_dataset_id": replacement.id,
+                            "replacement_dataset_version": replacement.version},
+            )
+            replacement = predecessor
+        transaction.transition_artifact_status(reference, expected_status=expected_status, status="active", provenance=provenance)
+        transaction._artifacts["active_dataset_id"] = reference.id
+        self._artifacts = transaction.snapshot()
         return reference
 
     def transition_artifact_status(
@@ -878,8 +1222,9 @@ class StateArtifactStore:
 
     def _replace_stored_artifact(self, artifact: StoredArtifact) -> None:
         files = dict(self._artifacts.get("files") or {})
-        record = dict(files.get(artifact.id) or {})
-        if record:
+        record = self._file_registration(artifact.id)
+        if record is not None:
+            record = dict(record)
             record["status"] = artifact.status
             record["content"] = artifact.model_dump(mode="json")
             files[artifact.id] = record

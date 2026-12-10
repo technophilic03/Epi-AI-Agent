@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from api.activity_store import SqliteActivityStore
+from api.feedback import FeedbackStore
 from api.conversation_history import (
     ConversationTitleGenerator,
     ConversationHistoryStore,
@@ -32,6 +33,13 @@ from db_rag.retrieval_status import lexical_fallback_status
 from db_rag.session_studies import bind_session_studies
 from epi_agent.activity import NULL_ACTIVITY_SINK
 from epi_agent.studies import StudyRegistry
+from epi_agent.nhanes_mcp.provider import (
+    bind_studies as bind_nhanes_studies, metadata_only_study_ids,
+    source_for as nhanes_source_for,
+)
+from epi_agent.tool_packs.publication.pubmed import PubMedClient, PubMedSettings
+from epi_agent.tool_packs.publication.pubmed_coordinator import PubMedCoordinator
+from utils.conversation_cost import ConversationCostStore, MeteredModel, conversation_price_for
 from epi_agent.runtimes.python import LocalPythonRuntime
 from graph.builder import build_graph
 from llm_vllm import build_chat_llm, build_openai_llm, resolve_provider_api_key
@@ -169,6 +177,7 @@ def build_application(
     if environ is None:
         load_app_environment()
         environ = os.environ
+    environ = dict(environ)
 
     catalog = model_availability or model_availability_from_configured_credentials(
         environ
@@ -208,19 +217,58 @@ def build_application(
         else static_dir()
     )
 
-    studies = discover_studies(selected_study_root / "studies")
+    metadata_only_ids = metadata_only_study_ids(environ)
+    studies = discover_studies(
+        selected_study_root / "studies", metadata_only_study_ids=metadata_only_ids,
+    )
+    configured_studies = bind_nhanes_studies(studies, environ)
+    mcp_readiness = {
+        study.study_id: DbRagReadiness(
+            status="available", message="Black Swan NHANES MCP extraction is configured.",
+        ) for study in configured_studies.values if nhanes_source_for(study)
+    }
+    pubmed_settings = PubMedSettings.from_mapping(environ)
+    pubmed_coordinator = (
+        PubMedCoordinator(runtime_root_path / "pubmed_cache.sqlite3")
+        if pubmed_settings.email else None
+    )
+    cost_store = (
+        ConversationCostStore(runtime_root_path / "conversation_costs.sqlite3")
+        if environ.get("REPORT_AGENT_CONVERSATION_COST_ENABLED", "").strip() == "1" else None
+    )
+    web_search_client = None
+    if environ.get("REPORT_AGENT_WEB_SEARCH_PROVIDER", "").strip() == "agentcore":
+        from utils.bedrock_search import AgentCoreWebSearch
+        web_search_client = AgentCoreWebSearch(region_name=environ.get("AWS_REGION", "us-east-1"))
     embedding_startup = initialize_embedding(environ)
     embedding_route = embedding_startup.route
     embedding_startup_status = assess_study_compatibility(
         embedding_startup.status,
         embedding_route,
-        studies,
+        StudyRegistry(study for study in studies.values if study.study_id not in metadata_only_ids),
     )
     db_rag_embedding_model = embedding_route.model
     db_rag_readiness = _db_rag_readiness(
         studies,
         embedding_route=embedding_route,
     )
+
+    if mcp_readiness:
+        db_rag_readiness = DbRagReadiness(
+            status="available", message="NHANES MCP dataset retrieval is available.",
+        )
+
+    def title_generator_factory(_settings, _provider_api_key, *, owner_user_id, thread_id=None):
+        model = build_chat_llm(
+            model_name=title_model, profile=title_profile,
+            api_key=_provider_key(title_profile, environ),
+        )
+        if cost_store is not None and thread_id is not None:
+            model = MeteredModel(
+                model, cost_store.tracker(owner_user_id, thread_id),
+                title_profile.served_model_id, conversation_price_for(title_profile),
+            )
+        return ConversationTitleGenerator(model)
 
     def graph_factory(
         settings: RuntimeSettings,
@@ -245,20 +293,32 @@ def build_application(
         if profile.provider != "openai":
             llm_kwargs["profile"] = profile
         llm = llm_builder(**llm_kwargs)
+        if cost_store is not None:
+            llm = MeteredModel(
+                llm, cost_store.tracker(context.owner_user_id, context.thread_id),
+                profile.served_model_id, conversation_price_for(profile),
+            )
         return build_graph(
             llm,
             model_profile=profile,
             db_path=db_path,
             runtime_root=runtime_root_path,
             storage=context.storage,
-            studies=bound_studies.studies,
-            db_rag_readiness_by_study=bound_studies.readiness,
+            studies=bind_nhanes_studies(bound_studies.studies, environ),
+            db_rag_readiness_by_study={**bound_studies.readiness, **mcp_readiness},
             db_rag_embedding_model=db_rag_embedding_model,
             max_iterations=max_iterations,
             python_runtime=LocalPythonRuntime(
                 runtime_root=context.storage.execution,
             ),
             activity_sink=activity_store or NULL_ACTIVITY_SINK,
+            web_search=web_search_client,
+            pubmed_enabled=bool(pubmed_settings.email),
+            pubmed_client=(PubMedClient(
+                settings_factory=lambda: pubmed_settings,
+                request=pubmed_coordinator.request, coordinator=pubmed_coordinator,
+                owner_user_id=context.owner_user_id,
+            ) if pubmed_coordinator is not None else None),
         )
 
     runtime_settings = {
@@ -279,15 +339,8 @@ def build_application(
         runtime_root=runtime_root_path,
         checkpoint_path=db_path,
         history_store=history_store,
-        title_generator_factory=lambda _settings, _provider_api_key: (
-            ConversationTitleGenerator(
-                build_chat_llm(
-                    model_name=title_model,
-                    profile=title_profile,
-                    api_key=_provider_key(title_profile, environ),
-                )
-            )
-        ),
+        conversation_cost_store=cost_store,
+        title_generator_factory=title_generator_factory,
         capabilities=RuntimeCapabilities(
             python_execution=RuntimeCapability(
                 status="available",
@@ -317,6 +370,7 @@ def build_application(
 
     application = create_app(
         runtime=report_runtime,
+        feedback_store=FeedbackStore(runtime_root_path / "feedback.sqlite3"),
         provider_api_key="local-environment",
         static_dir=selected_static_dir,
     )

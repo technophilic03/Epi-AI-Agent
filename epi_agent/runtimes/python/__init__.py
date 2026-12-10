@@ -1,5 +1,6 @@
 from epi_agent.runtimes.python.local_process import LocalPythonRuntime
 from epi_agent.runtimes.python.models import (
+    PythonExecutionProvenance,
     PythonExecutionRequest,
     PythonExecutionResult,
     PythonRuntimeFailure,
@@ -8,6 +9,7 @@ from epi_agent.runtimes.python.models import (
 
 __all__ = [
     "LocalPythonRuntime",
+    "PythonExecutionProvenance",
     "PythonExecutionRequest",
     "PythonExecutionResult",
     "PythonRuntimeFailure",

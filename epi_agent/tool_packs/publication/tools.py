@@ -18,6 +18,7 @@ from epi_agent.protocol import (
     ToolResult,
     ToolSpec,
     require_context_study,
+    serialize_tool_result,
 )
 from epi_agent.registry import ToolRegistry
 from epi_agent.tool_packs.publication.pubmed import (
@@ -258,6 +259,36 @@ def _pubmed_error(error: Exception) -> ToolExecutionError:
     return ToolExecutionError("PUBMED_REQUEST_FAILED", str(error), recoverable=True)
 
 
+def _pubmed_observation(content: dict[str, Any], reference) -> ToolResult:
+    preview = json.loads(json.dumps(content))
+    if 'query' in preview:
+        preview['query'] = preview['query'][:300]
+    for _ in range(20):
+        result = ToolResult(message=json.dumps(preview, sort_keys=True), artifacts=(reference,))
+        rendered = json.loads(serialize_tool_result(result))
+        if rendered['message'] == result.message and rendered['artifacts']:
+            return result
+        preview['preview_truncated'] = True
+        rows = preview.get('hits', [preview])
+        changed = False
+        for row in rows:
+            if row.pop('authors', None):
+                changed = True
+            for field in ('title', 'journal', 'abstract'):
+                value = row.get(field)
+                if isinstance(value, str) and len(value) > 80:
+                    row[field] = value[:max(80, len(value) // 2)]
+                    changed = True
+            if not changed:
+                row.pop('doi', None)
+        if not changed and len(rows) > 1:
+            rows.pop()
+            preview['omitted_hits'] = len(content['hits']) - len(rows)
+        if isinstance(preview.get('query'), str) and len(preview['query']) > 80:
+            preview['query'] = preview['query'][:80]
+    raise PubMedRequestError('PubMed observation could not be bounded safely.')
+
+
 def _search_pubmed(client: PubMedClient, arguments: dict[str, Any], context: ToolContext) -> ToolResult:
     try:
         hits = client.search(
@@ -281,10 +312,7 @@ def _search_pubmed(client: PubMedClient, arguments: dict[str, Any], context: Too
         producer="publication-search_pubmed",
         summary=f"{len(hits)} PubMed literature hits",
     )
-    return ToolResult(
-        message=json.dumps(content, sort_keys=True),
-        artifacts=(reference,),
-    )
+    return _pubmed_observation(content, reference)
 
 
 def _open_pubmed_article(
@@ -304,10 +332,7 @@ def _open_pubmed_article(
         producer="publication-open_pubmed_article",
         summary=f"PubMed article {pmid}",
     )
-    return ToolResult(
-        message=json.dumps(article, sort_keys=True),
-        artifacts=(reference,),
-    )
+    return _pubmed_observation(article, reference)
 
 
 @dataclass(frozen=True)

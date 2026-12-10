@@ -101,6 +101,23 @@ def _runtime_failure(error: PythonRuntimeFailure) -> ToolExecutionError:
     )
 
 
+def _retain_failed_analysis(error: PythonRuntimeFailure, arguments: dict, context: ToolContext, stored: Any) -> None:
+    if not error.execution_started:
+        return
+    input_ref = ArtifactIdentity(id=stored.id, kind=stored.kind, version=stored.version) if stored else None
+    failed_run = AnalysisRun(
+        method="custom_python", dataset=input_ref,
+        specification={key: arguments[key] for key in ("analysis_goal", "code", "code_summary", "code_assumptions")},
+        output_text=str((error.details or {}).get("partial_output_text", ""))[:100_000],
+        runtime={"execution_mode": "guarded_local", "security_boundary": "none", "status": "failed"},
+        diagnostics={"execution_status": "failed", "error_code": error.code},
+    )
+    reference = save_analysis_run(context.artifact_store, failed_run, thread_id=context.thread_id, status="rejected")
+    error.details = {**(error.details or {}), "failed_analysis_run": {
+        "id": reference.id, "kind": reference.kind, "version": reference.version,
+    }}
+
+
 def _result_message(run: AnalysisRun) -> str:
     payload = {
         "method": run.method,
@@ -223,18 +240,20 @@ class RunCustomPythonTool:
         try:
             execution = self._runtime.execute(request, datasets)
         except PythonRuntimeFailure as error:
+            _retain_failed_analysis(error, arguments, context, stored)
             raise _runtime_failure(error) from error
 
         if not execution.output_text.strip() and not execution.figure_png:
-            raise ToolExecutionError(
+            error = PythonRuntimeFailure(
                 "PYTHON_EMPTY_OUTPUT",
                 (
                     "Custom Python must print reviewable output or create "
                     "a Matplotlib figure."
                 ),
-                recoverable=True,
-                details={"execution_started": True},
+                category="invalid_output", recoverable=True, execution_started=True,
             )
+            _retain_failed_analysis(error, arguments, context, stored)
+            raise _runtime_failure(error)
         figure_references = ()
         if execution.figure_png:
             figure_references = (

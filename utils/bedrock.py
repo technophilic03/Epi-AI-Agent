@@ -85,6 +85,7 @@ _NAMED_MODELS = {
     "openai.gpt-5.6-terra": _Capabilities(1_050_000, 128_000, True, False, None, True),
     "openai.gpt-5.6-sol": _Capabilities(1_050_000, 128_000, True, False, "low", True),
     "anthropic.claude-sonnet-5": _Capabilities(1_000_000, 128_000, True, False, "medium", True),
+    "anthropic.claude-sonnet-5-5": _Capabilities(1_000_000, 128_000, True, False, "high", True),
     "deepseek.v3.2": _Capabilities(163_840, 8_192),
     "minimax.minimax-m2.5": _Capabilities(196_608, 8_192),
     "qwen.qwen3-coder-next": _Capabilities(262_144, 16_384),
@@ -303,16 +304,20 @@ def filter_bedrock_profiles(profiles: Mapping[str, ModelRuntimeProfile], environ
     return filtered
 
 
-def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperature: float | None, top_p: float | None):
+def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperature: float | None,
+                       top_p: float | None, request_attempts: int | None = None):
     from botocore.config import Config
     from langchain_aws import ChatBedrockConverse
+    if request_attempts is not None and (type(request_attempts) is not int or request_attempts < 1):
+        raise ValueError("request_attempts must be a positive integer")
     settings_env = dict(os.environ) | {"BEDROCK_API_KEY": api_key}
     if profile.bedrock_region:
         settings_env["BEDROCK_REGION"] = profile.bedrock_region
     settings = resolve_bedrock_settings(settings_env)
     from utils.bedrock_mantle import MANTLE_GEMMA, build_mantle_chat
     if profile.served_model_id == MANTLE_GEMMA:
-        return build_mantle_chat(profile, settings, temperature=temperature, top_p=top_p)
+        return build_mantle_chat(profile, settings, temperature=temperature, top_p=top_p,
+                                 **({"request_attempts": request_attempts} if request_attempts is not None else {}))
     base_model = profile.bedrock_base_model_id or profile.served_model_id
     if not profile.bedrock_base_model_id and base_model.split(".")[0] in {
         "us", "eu", "apac", "global", "us-gov", "sa", "amer", "au", "jp", "in",
@@ -328,7 +333,7 @@ def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperatur
         disable_streaming=False,
         supports_tool_choice_values=("auto", "any", "tool"),
         config=Config(connect_timeout=10, read_timeout=profile.request_timeout_seconds,
-                      retries={"total_max_attempts": 3, "mode": "standard"}),
+                      retries={"total_max_attempts": request_attempts or 3, "mode": "standard"}),
     )
     if profile.supports_sampling_controls:
         if temperature is not None:

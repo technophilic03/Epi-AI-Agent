@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from typing import Any, Literal
 
@@ -25,8 +26,24 @@ class PythonRuntimeManifest(BaseModel):
     language: Literal["Python"] = "Python"
     version: str = Field(min_length=1)
     packages: list[RuntimePackage] = Field(default_factory=list)
-    execution_mode: Literal["guarded_local"] = "guarded_local"
-    security_boundary: Literal["none"] = "none"
+    execution_mode: Literal["guarded_local", "docker_broker"] = "guarded_local"
+    security_boundary: Literal["none", "docker"] = "none"
+
+
+class PythonExecutionProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    owner_storage_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    thread_id: str = Field(min_length=1, max_length=128)
+    job_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    selected_dataset_id: str | None = Field(default=None, min_length=1, max_length=512)
+    code_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    worker_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    base_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    queued_at: datetime
+    started_at: datetime
+    finished_at: datetime
+    terminal_status: Literal["succeeded", "failed"] = "succeeded"
 
 
 class PythonExecutionResult(BaseModel):

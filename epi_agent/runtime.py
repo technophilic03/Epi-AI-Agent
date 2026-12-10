@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, NotRequired
@@ -22,11 +22,13 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RunnableConfig, interrupt
 
 from epi_agent.activity import ActivitySink, NULL_ACTIVITY_SINK, notify_activity
-from epi_agent.artifacts import StateArtifactStore
+from epi_agent.artifacts import StateArtifactStore, is_plan_review_revision_reference
+from epi_agent.metadata_evidence import uses_assessed_clarification
 from epi_agent.model_responses import (
     ModelResponseProtocolError,
     observe_model_response,
 )
+from epi_agent.plan_revisions import _clarification_revision_requests, dataset_feedback_for_turn
 from epi_agent.protocol import (
     ArtifactRef,
     ToolContext,
@@ -38,11 +40,14 @@ from epi_agent.registry import ToolRegistry
 from epi_agent.tool_tracking import ToolTracking, record_unexecuted
 from epi_agent.studies import StudyRegistry
 from epi_agent.tool_call_protocol import (
+    TOOL_ARGUMENT_REPAIR_REQUIRED_CODE,
     aborted_tool_messages,
     error_tool_message,
     internal_tool_error,
+    sanitize_tool_error_history,
     tool_error_content as _tool_error_content,
 )
+from graph.conversation_schema import ReviewDecisionFields
 from graph.conversation_events import (
     append_conversation_event,
     build_assistant_event,
@@ -63,7 +68,6 @@ from utils.runtime_defaults import DEFAULT_EPI_AGENT_MAX_ITERATIONS
 
 _REPEATED_FAILURE_LIMIT = 2
 _REPEATED_TOOL_CALL_REJECTED_CODE = "REPEATED_TOOL_CALL_REJECTED"
-_TOOL_ARGUMENT_REPAIR_REQUIRED_CODE = "TOOL_ARGUMENT_REPAIR_REQUIRED"
 _TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE = "TOOL_ARGUMENT_REPAIR_EXHAUSTED"
 _SQL_REPAIR_ERROR_CODE = "SQL_REPAIR_REQUIRED"
 _SQL_REPAIR_EXHAUSTED_CODE = "SQL_REPAIR_BUDGET_EXHAUSTED"
@@ -83,6 +87,7 @@ _DATASET_ARTIFACT_KINDS = {
     "db_rag_result",
     "subset",
 }
+_COMMENTARY_ARTIFACT_KINDS = _DATASET_ARTIFACT_KINDS | {"analysis_run", "figure", "table"}
 _TOOL_FAILURE_RECOVERY_INSTRUCTION = (
     "Correct the call, choose another tool, or answer from existing evidence. "
     "Do not repeat the failed call unchanged."
@@ -516,7 +521,7 @@ def _invalid_tool_call_feedback(answer: AIMessage) -> SystemMessage:
     return SystemMessage(
         content=json.dumps(
             {
-                "code": _TOOL_ARGUMENT_REPAIR_REQUIRED_CODE,
+                "code": TOOL_ARGUMENT_REPAIR_REQUIRED_CODE,
                 "instruction": (
                     "Call the intended tool once more with valid JSON arguments "
                     "matching its advertised schema. This is the only repair "
@@ -701,7 +706,18 @@ def _prepare_model_request(
 
     output_state = dict(state.get("model_output_state") or {})
     phase = str(output_state.get("phase") or "idle")
-    state_messages = list(state.get("messages") or [])
+    events = (state.get("artifacts") or {}).get("conversation_events") or []
+    state_messages = sanitize_tool_error_history(
+        state.get("messages") or [],
+        published_assistant_texts={
+            event["text"].strip()
+            for event in events
+            if isinstance(event, dict)
+            and event.get("type") == "assistant"
+            and event.get("status") in ("commentary", "done")
+            and isinstance(event.get("text"), str)
+        },
+    )
     try:
         context_prompt = agent_config.context_prompt_factory(state).strip()
     except ContextPromptError as error:
@@ -956,6 +972,107 @@ async def _acall_model(
     return patch
 
 
+def _recorded_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp if timestamp.utcoffset() is not None else None
+
+
+def _current_user_turn_started_at(
+    artifacts: dict[str, Any], user_turn_hash: str | None,
+) -> datetime | None:
+    if not user_turn_hash:
+        return None
+    for event in reversed(artifacts.get("conversation_events") or []):
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") != "user":
+            continue
+        if (
+            event.get("actor_role") != "user"
+            or event.get("user_turn_hash") != user_turn_hash
+            or not isinstance(event.get("event_id"), str)
+            or not event["event_id"].strip()
+            or type(event.get("seq")) is not int
+            or event["seq"] < 1
+        ):
+            return None
+        return _recorded_time(event.get("created_at"))
+    return None
+
+
+def _has_unapproved_commentary_artifacts(
+    state: dict[str, Any], artifacts: dict[str, Any], user_turn_hash: str | None,
+) -> bool:
+    current_refs = [
+        *(state.get("current_turn_artifact_refs") or []),
+        *(state.get("current_turn_output_artifact_refs") or []),
+    ]
+    if current_refs:
+        store = StateArtifactStore.from_state(state)
+        for value in current_refs:
+            if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+                return True
+            if value["kind"] not in _COMMENTARY_ARTIFACT_KINDS:
+                continue
+            try:
+                artifact = store.require(ArtifactRef(
+                    id=str(value["id"]), kind=value["kind"], version=int(value["version"]),
+                ))
+            except (KeyError, TypeError, ValueError):
+                return True
+            if artifact.status != "active":
+                return True
+
+    # Failed tools can retain outputs without returning a ToolResult and
+    # adding its references. Only ignore such outputs when they predate this turn.
+    turn_started_at = _current_user_turn_started_at(artifacts, user_turn_hash)
+    for collection, default_kind, default_status in (
+        ("files", "", None),
+        ("datasets", "dataset", "active"),
+    ):
+        for record in (artifacts.get(collection) or {}).values():
+            if (
+                not isinstance(record, dict)
+                or record.get("kind", default_kind) not in _COMMENTARY_ARTIFACT_KINDS
+                or record.get("status", default_status) == "active"
+            ):
+                continue
+            created_at = _recorded_time(record.get("created_at"))
+            if turn_started_at is None or created_at is None or created_at >= turn_started_at:
+                return True
+    return False
+
+
+def _assistant_commentary_patch(
+    state: dict[str, Any], answer: AIMessage, *, agent_name: str,
+) -> dict[str, Any]:
+    text = str(answer.text).strip()
+    if not text:
+        return {}
+    artifacts = dict(state.get("artifacts") or {})
+    if uses_assessed_clarification(answer.tool_calls, artifacts):
+        return {}
+    meta = dict(state.get("meta") or {})
+    user_turn_hash = str(meta.get(MetaKeys.LAST_USER_MESSAGE_HASH) or "").strip() or None
+    if _has_unapproved_commentary_artifacts(state, artifacts, user_turn_hash):
+        return {}
+    event_state = append_conversation_event(
+        {"artifacts": artifacts, "meta": meta},
+        build_assistant_event(
+            actor=agent_name,
+            user_turn_hash=user_turn_hash,
+            text=text,
+            status="commentary",
+        ),
+    )
+    return {"artifacts": event_state["artifacts"], "meta": event_state["meta"]}
+
+
 def _model_answer_patch(
     state: dict[str, Any],
     *,
@@ -1157,6 +1274,8 @@ def _model_answer_patch(
         "completion_blocked": False,
         "model_output_state": output_state,
     }
+    if answer.tool_calls:
+        patch.update(_assistant_commentary_patch(state, answer, agent_name=agent_config.agent_name))
     if not answer.tool_calls:
         issues = (
             []
@@ -1169,6 +1288,7 @@ def _model_answer_patch(
             )
         )
         if issues:
+            patch.update(_assistant_commentary_patch(state, answer, agent_name=agent_config.agent_name))
             patch.update(
                 {
                     "messages": [
@@ -1493,16 +1613,20 @@ def _execute_tools(
     known_output_refs = {
         (str(item.get("id") or ""), str(item.get("kind") or ""), item.get("version"))
         for item in output_refs
-        if isinstance(item, dict)
+        if isinstance(item, dict) and item.get("kind") != "dataset_plan"
     }
     messages: list[ToolMessage] = []
     terminal_control: dict[str, Any] | None = None
     terminal_error: dict[str, Any] | None = None
     clarification_exchanges: list[dict[str, str]] = []
-    conversation_review_decisions: list[dict[str, str]] = []
+    conversation_review_decisions: list[ReviewDecisionFields] = []
     tool_state_patch: dict[str, Any] = {}
     for call_index, call in enumerate(calls):
         cancellation_point()
+        try:
+            capabilities = agent_config.registry.spec(call["name"]).evidence_capabilities
+        except ToolExecutionError:
+            capabilities = ()
         tracking = ToolTracking(agent_config.activity_sink, thread_id, call, artifact_store)
         name = call["name"]
         arguments = call["args"]
@@ -1864,7 +1988,28 @@ def _execute_tools(
             if reference.id not in known_ids:
                 artifact_ids.append(reference.id)
                 known_ids.add(reference.id)
+        # Plan mutations run alone. Compare each returned plan with the node's
+        # input checkpoint so opening or validating a plan cannot select it.
+        prior_files = (state.get("artifacts") or {}).get("files") or {}
+        for reference in (*result.artifacts, *result.output_artifacts):
+            if reference.kind != "dataset_plan":
+                continue
+            previous = (prior_files.get(reference.id) or {}).get("content") or {}
+            try:
+                current = artifact_store.require(reference)
+            except (KeyError, ValueError):
+                continue
+            if (
+                previous.get("kind") != current.kind or previous.get("id") != current.id
+                or previous.get("version") != current.version or previous.get("status") != current.status
+            ):
+                selected = asdict(reference)
+                if selected in output_refs:
+                    output_refs.remove(selected)
+                output_refs.append(selected)
         for reference in result.output_artifacts:
+            if reference.kind == "dataset_plan":
+                continue
             reference_key = (reference.id, reference.kind, reference.version)
             if reference_key not in known_output_refs:
                 output_refs.append(
@@ -1883,9 +2028,7 @@ def _execute_tools(
                 dict(result.clarification_exchange)
             )
         if result.conversation_review_decision is not None:
-            conversation_review_decisions.append(
-                dict(result.conversation_review_decision)
-            )
+            conversation_review_decisions.append(result.conversation_review_decision)
         pending_analysis_references: list[ArtifactRef] = []
         for reference in result.artifacts:
             if reference.kind != "analysis_run":
@@ -1943,9 +2086,7 @@ def _execute_tools(
             build_review_decision_event(
                 actor="human",
                 user_turn_hash=user_turn_hash,
-                review_kind=str(decision["review_kind"]),
-                decision=str(decision["decision"]),
-                text=str(decision["text"]),
+                **decision,
             ),
         )
     if terminal_control is not None and terminal_control.get("status") == "cancelled":
@@ -2041,6 +2182,93 @@ def _python_dependency_terminal_warning(
     )
 
 
+def _restored_revision_plans(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Recover an outstanding revision from its exact recorded user event."""
+    artifacts = state.get("artifacts") or {}
+    user = next((
+        event for event in reversed(artifacts.get("conversation_events") or [])
+        if isinstance(event, dict) and event.get("type") == "user"
+    ), {})
+    request = {key: user.get(key) for key in ("event_id", "user_turn_hash", "text")}
+    turn_hash = (state.get("meta") or {}).get(MetaKeys.LAST_USER_MESSAGE_HASH)
+    if (
+        user.get("actor_role") != "user" or user.get("status") not in (None, "done")
+        or any(not isinstance(value, str) or not value.strip() for value in request.values())
+        or (turn_hash is not None and turn_hash != request["user_turn_hash"])
+    ):
+        return []
+    requests = [request, *_clarification_revision_requests(artifacts.get("conversation_events") or [])]
+    # The revision request is stamped on the first proposal. Later edits and
+    # review decisions record the exact predecessor in supersedes.
+    proposals = [[] for _ in requests]
+    children: dict[tuple[str, int], list[tuple[str, dict[str, Any]]]] = {}
+    for artifact_id, record in (artifacts.get("files") or {}).items():
+        plan = record.get("content") if isinstance(record, dict) else None
+        if not isinstance(plan, dict) or plan.get("kind") != "dataset_plan":
+            continue
+        provenance = plan.get("provenance")
+        if not isinstance(provenance, dict):
+            continue
+        for candidates, evidence in zip(proposals, requests):
+            if provenance.get("revision_request") == evidence:
+                candidates.append((artifact_id, plan))
+        parent_id, version = provenance.get("supersedes"), plan.get("version")
+        if isinstance(parent_id, str) and type(version) is int and version > 1:
+            children.setdefault((parent_id, version - 1), []).append((artifact_id, plan))
+
+    pending = next((candidates for candidates in reversed(proposals) if candidates), [])
+    matches = []
+    visited = set()
+    while pending:
+        artifact_id, plan = pending.pop()
+        if artifact_id in visited:
+            continue
+        visited.add(artifact_id)
+        version = plan.get("version")
+        if plan.get("status") == "superseded" and type(version) is int:
+            successors = children.get((artifact_id, version))
+            if successors:
+                pending.extend(successors)
+                continue
+            # A broken chain is a stale target rather than evidence for some
+            # older approved plan.
+        if plan.get("status") in {"draft", "approved", "superseded"}:
+            matches.append({"id": artifact_id, "kind": "dataset_plan", "version": version})
+    return matches
+
+
+def _latest_plan_output(state: dict[str, Any]) -> dict[str, Any] | None:
+    files = (state.get("artifacts") or {}).get("files") or {}
+    for ref in reversed(state.get("current_turn_output_artifact_refs") or []):
+        if not isinstance(ref, dict):
+            continue
+        if ref.get("kind") == "dataset_plan":
+            return ref
+        # A damaged kind tag must not hide an otherwise identifiable plan.
+        artifact_id = ref.get("id")
+        record = files.get(artifact_id) if isinstance(artifact_id, str) else None
+        stored = record.get("content") if isinstance(record, dict) else None
+        if isinstance(stored, dict) and stored.get("kind") == "dataset_plan":
+            return ref
+    return None
+
+
+def _already_reviewed_pending_dataset(state, store, plan, dataset_ref, current_refs):
+    """Only the predecessor of this turn's exact feedback has already had its review."""
+    refs = [ref for ref in current_refs if isinstance(ref, dict) and ref.get("kind") == "dataset_review_feedback"]
+    meta = state.get("meta") or {}
+    turn_hash = meta.get(MetaKeys.LAST_USER_MESSAGE_HASH)
+    if not refs or not turn_hash or not meta.get("thread_id"):
+        return False
+    feedback = dataset_feedback_for_turn(store, plan, thread_id=meta["thread_id"], user_turn_hash=turn_hash)
+    return (
+        feedback is not None
+        and any(ref.get("id") == feedback.id and ref.get("version") == feedback.version for ref in refs)
+        and feedback.content["dataset_id"] == dataset_ref.id
+        and feedback.content["dataset_version"] == dataset_ref.version
+    )
+
+
 def analysis_completion_issues(state: dict[str, Any]) -> list[str]:
     if _sql_repair_budget_exhausted(
         list(state.get("failure_signatures") or [])
@@ -2048,18 +2276,31 @@ def analysis_completion_issues(state: dict[str, Any]) -> list[str]:
         return []
     store = StateArtifactStore.from_state(state)
     current_refs = list(state.get("current_turn_artifact_refs") or [])
+    selected = _latest_plan_output(state)
+    if selected is None:
+        matches = _restored_revision_plans(state)
+        if len(matches) > 1:
+            targets = ",".join(f"{ref['id']}:v{ref['version']}" for ref in matches)
+            return [f"dataset_plan_ambiguous_requires_general_request_clarification:{targets}"]
+        selected = matches[0] if matches else None
     latest_plan: ArtifactRef | None = None
-    for value in current_refs:
-        if not isinstance(value, dict) or value.get("kind") != "dataset_plan":
-            continue
-        try:
-            latest_plan = ArtifactRef(
-                id=str(value["id"]),
-                kind="dataset_plan",
-                version=int(value["version"]),
-            )
-        except (KeyError, TypeError, ValueError):
-            continue
+    if selected is not None:
+        plan_id, version = selected.get("id"), selected.get("version")
+        if (
+            selected.get("kind") != "dataset_plan" or not isinstance(plan_id, str) or not plan_id.strip()
+            or type(version) is not int or version < 1
+        ):
+            return [f"dataset_plan_stale:{plan_id}:v{version}"]
+        latest_plan = ArtifactRef(id=plan_id, kind="dataset_plan", version=version)
+    else:
+        # Historical checkpoints can contain only unclassified evidence refs.
+        for value in current_refs:
+            if not isinstance(value, dict) or value.get("kind") != "dataset_plan":
+                continue
+            try:
+                latest_plan = ArtifactRef(id=str(value["id"]), kind="dataset_plan", version=int(value["version"]))
+            except (KeyError, TypeError, ValueError):
+                continue
     if latest_plan is not None:
         try:
             stored_plan = store.require(latest_plan)
@@ -2067,7 +2308,14 @@ def analysis_completion_issues(state: dict[str, Any]) -> list[str]:
             return [
                 f"dataset_plan_stale:{latest_plan.id}:v{latest_plan.version}"
             ]
-        if stored_plan.status == "draft":
+        if selected is not None and (
+            stored_plan.id != latest_plan.id or stored_plan.status not in {"draft", "approved"}
+        ):
+            return [f"dataset_plan_stale:{latest_plan.id}:v{latest_plan.version}"]
+        if (
+            stored_plan.status == "draft"
+            and not is_plan_review_revision_reference(stored_plan)
+        ):
             if list(stored_plan.content.get("unresolved") or []):
                 return [
                     "dataset_plan_unresolved_requires_general_request_clarification:"
@@ -2154,10 +2402,11 @@ def analysis_completion_issues(state: dict[str, Any]) -> list[str]:
                         f"dataset_inspection_required:{dataset_ref.id}:"
                         f"v{dataset_ref.version}"
                     ]
-                return [
-                    f"dataset_review_required:{dataset_ref.id}:"
-                    f"v{dataset_ref.version}"
-                ]
+                if not _already_reviewed_pending_dataset(state, store, stored_plan, dataset_ref, current_refs):
+                    return [
+                        f"dataset_review_required:{dataset_ref.id}:"
+                        f"v{dataset_ref.version}"
+                    ]
             else:
                 return [
                     f"dataset_extraction_required:{latest_plan.id}:"

@@ -28,6 +28,8 @@ def is_published_artifact(
     artifact: dict[str, Any] | None,
 ) -> bool:
     record = dict(artifact or {})
+    if record.get("kind") in {"metadata_delivery", "dataset_requirement_assessment"}:
+        return False
     if _is_executor_output(record):
         return record.get("status") == "approved"
     if _is_epi_analysis_output(record):

@@ -156,6 +156,7 @@ def _review_payload(
     context: ToolContext,
     plan_id: str,
     version: int,
+    descriptions: dict[tuple[str, str, str], str],
 ) -> dict[str, Any]:
     concepts = [concept.model_dump(mode="json") for concept in plan.concepts]
     columns: list[dict[str, Any]] = []
@@ -177,9 +178,7 @@ def _review_payload(
             presented = {
                 **field,
                 "roles": ["requested"],
-                "description": str(
-                    field.get("description") or label
-                ).strip(),
+                "description": descriptions.get(reference, ""),
                 "required": False,
                 "key": _column_key(field),
             }
@@ -249,11 +248,33 @@ def _plan_review_view(
     plan_id: str,
     version: int,
 ) -> dict[str, Any]:
+    from epi_agent.nhanes_mcp import cycles
+    from epi_agent.nhanes_mcp.provider import source_for_plan
+    from epi_agent.nhanes_mcp.workflow import require_source
+
+    study = require_context_study(context, plan.study_id)
+    source = source_for_plan(study, plan)
+    descriptions = {}
+    selected_cycles = []
+    technical_details = ""
+    if plan.source_codebooks:
+        source = source or require_source(study)
+        _, resolved = cycles.bind(plan, context, source)
+        descriptions = _nhanes_field_descriptions(source.source_id, resolved)
+        technical_details = _nhanes_review_details(
+            plan, context, source=source, books=resolved[0][3],
+        )
+    if source is not None:
+        selected_cycles = [mapping.cycle for mapping in plan.cycle_mappings] or [source.cycle]
+    else:
+        descriptions = _catalog_field_descriptions(plan, study.catalog)
+
     display = _review_payload(
         plan,
         context=context,
         plan_id=plan_id,
         version=version,
+        descriptions=descriptions,
     )
     groups = list(dict(display["grouped_review"]).get("groups") or [])
     linkage = dict(display["data_linkage"])
@@ -278,6 +299,9 @@ def _plan_review_view(
             {
                 "dataset_title": deterministic_dataset_name(goal_text=plan.goal),
                 "goal": plan.goal,
+                "cycles": selected_cycles,
+                "warnings": cycles.pooling_warnings(plan),
+                "technical_details": technical_details,
                 "concept_groups": groups,
                 "selected_fields": selected_fields,
                 "filters": list(display.get("filters") or []),
@@ -289,8 +313,80 @@ def _plan_review_view(
     )
 
 
-def _table_ref(source: Any, table: Any) -> tuple[str, str]:
-    return (str(source or "").strip(), str(table or "").strip())
+def _catalog_field_descriptions(plan, catalog):
+    field_metadata = getattr(catalog, "field_metadata", None)
+    if not callable(field_metadata):
+        return {}
+    descriptions = {}
+    for concept in plan.concepts:
+        for field in concept.fields:
+            key = _field_ref(field)
+            metadata = field_metadata(*key) or {}
+            descriptions[key] = str(metadata.get("description") or "").strip()
+    return descriptions
+
+
+def _nhanes_field_descriptions(source_id, resolved):
+    by_field = {}
+    for cycle, _, _, books in resolved:
+        for table, book in books.items():
+            for column, entry in book["fields"].items():
+                label = (entry.get("label") or "").strip()
+                question = (entry.get("question") or "").strip()
+                description = label or (question if len(question) <= 180 else "")
+                by_field.setdefault((source_id, table, column), []).append((cycle, description))
+
+    descriptions = {}
+    for field, entries in by_field.items():
+        label = entries[0][1]
+        if len(entries) == len(resolved) and all(text == label for _, text in entries):
+            descriptions[field] = label
+        else:
+            descriptions[field] = " · ".join(f"{cycle}: {text}" for cycle, text in entries if text)
+    return descriptions
+
+
+def _nhanes_review_details(plan, context, *, source=None, books=None):
+    if not plan.source_codebooks:
+        return ""
+    from epi_agent.nhanes_mcp.transform import filters_sql
+
+    if books is None:
+        from epi_agent.nhanes_mcp.workflow import bind_codebooks, require_source
+
+        source = require_source(require_context_study(context, plan.study_id))
+        _, books = bind_codebooks(plan, context, source)
+    lines = [f"CDC NHANES {source.cycle} via Black Swan MCP. One row per participant."]
+    if plan.cycle_mappings:
+        from epi_agent.nhanes_mcp.cycles import pooling_warnings
+        lines = ["Stack the following releases after preparing each independently. Output grain is CYCLE and the selected participant ID."]
+        for mapping in plan.cycle_mappings:
+            for logical, physical in mapping.tables.items():
+                names = ", ".join(f"{name} = {field}" for name, field in physical.columns.items())
+                lines.append(f"{mapping.cycle} {logical} uses {physical.table} ({names}). {physical.compatibility}")
+        for d in plan.pool_derivations:
+            if d.kind == "scaled_weight":
+                lines.append(f"Retain {d.input_column} and calculate {d.output_column} using release multipliers {d.factors}.")
+            else:
+                lines.append(f"Retain {d.input_column} and form {d.output_column} from CYCLE and the original stratum.")
+        lines.extend(pooling_warnings(plan))
+    for op in plan.operations:
+        if op.name.lower() == "join":
+            if op.join_type == "left":
+                lines.append(f"Keep all rows from {op.left_table} when linking {op.right_table} by SEQN.")
+            else:
+                lines.append(f"Require matching SEQN in {op.left_table} and {op.right_table}.")
+    for reduction in plan.reductions:
+        if reduction.strategy == "any_match":
+            condition, _ = filters_sql(reduction.filters, source.source_id, books)
+            lines.append(f"{reduction.table}: mark 1 when any record matches {condition}; mark 0 when records exist but none match. A missing comparison that does not evaluate true adds no match. A participant kept by a left join with no source record has a missing indicator.")
+        else:
+            for agg in reduction.aggregates:
+                lines.append(f"Use the per-participant {agg.function} of {agg.field.table}.{agg.field.column}.")
+    if plan.filters:
+        condition, _ = filters_sql(plan.filters, source.source_id, books)
+        lines.append(f"Include participants meeting {condition}.")
+    return "\n" + " ".join(lines)
 
 
 def _operation_name(operation: dict[str, Any]) -> str:
@@ -550,6 +646,10 @@ def _data_linkage_payload(
                 }
             )
         relationships.append(relationship)
+    if plan.source_codebooks:
+        for relationship in relationships:
+            relationship["evidence_label"] = "CDC codebook participant key"
+        return {"relationships": relationships}
     try:
         from epi_agent.db_rag.tools import _verified_join_paths
 
@@ -645,12 +745,17 @@ def _selected_plan(
             fields.append(field)
         if fields:
             concepts.append({**content, "fields": fields})
-    return DatasetPlan.model_validate(
-        {
-            **plan.model_dump(mode="json"),
-            "concepts": concepts,
-        }
-    )
+    candidate = DatasetPlan.model_validate({**plan.model_dump(mode="json"), "concepts": concepts})
+    if candidate.cycle_mappings:
+        from epi_agent.nhanes_mcp.cycles import retain_selected_mappings
+
+        retain_selected_mappings(candidate)
+    if candidate.pool_derivations:
+        from epi_agent.db_rag.tools import _plan_output_fields
+
+        retained = {field.output_column or field.column for field in _plan_output_fields(candidate)}
+        candidate.pool_derivations = [d for d in candidate.pool_derivations if d.input_column in retained]
+    return candidate
 
 
 def _validate_plan(
@@ -666,6 +771,7 @@ def _validate_plan(
         artifact_store=temporary_store,
         thread_id=context.thread_id,
         policy=context.policy,
+        thread_storage=context.thread_storage,
     )
     _validate_dataset_plan(
         {
@@ -679,6 +785,7 @@ def _validate_plan(
 class RequestDatasetPlanReviewTool:
     spec = ToolSpec(
         name="dbrag-request_dataset_plan_review",
+        evidence_capabilities=("review",),
         description=(
             "Request human review of an exact validated dataset-plan version. "
             "The review visibly includes each explicit join strategy. Call this "
@@ -719,7 +826,10 @@ class RequestDatasetPlanReviewTool:
         if dict(stored.provenance.get("review_context") or {}).get("selection_empty"):
             raise ToolExecutionError(
                 "PLAN_REVISION_REQUIRED",
-                "This draft retains excluded fields for reference only. Apply the human feedback and save a replacement plan before requesting review.",
+                (
+                    "This draft retains excluded fields for reference only. "
+                    "Apply the human feedback and save a replacement plan before requesting review."
+                ),
                 recoverable=True,
             )
         _validate_dataset_plan(
@@ -854,7 +964,7 @@ class RequestDatasetPlanReviewTool:
                     "status=approved. "
                     f"Frozen approved output fields: {json.dumps(output_summary)}. "
                     f"Excluded field keys: {json.dumps(excluded_keys)}. "
-                    "Generate SQL only for these outputs; do not restore "
+                    "Prepare only these outputs; do not restore "
                     "unchecked variables from the earlier goal or operation references."
                 ),
                 artifacts=(reference,),
@@ -896,6 +1006,10 @@ class RequestDatasetPlanReviewTool:
                 "review_context": review_context,
             },
         )
+        empty_selection_notice = (
+            "The selection is empty. The original fields are retained for reference only. "
+            if not selected_keys_for_revision else ""
+        )
         return ToolResult(
             message=(
                 "Human requested a semantic revision. "
@@ -904,19 +1018,21 @@ class RequestDatasetPlanReviewTool:
                 f"plan_id={reference.id} version={reference.version} "
                 "status=draft. "
                 f"Review context: {json.dumps(review_context, sort_keys=True)}. "
-                + (
-                    "No variables are selected. Original fields are retained for reference only, not selected or approved. "
-                    "Use the feedback to save a replacement plan or ask a focused scientific clarification if necessary. Do not extract or automatically restore excluded variables. "
-                    if not selected_keys_for_revision else ""
-                )
-                +
+                f"{empty_selection_notice}"
+                "Follow the latest human instruction. If requirements cannot be met, "
+                "use general-request_clarification alone to name the chosen study, explain "
+                "available and unavailable fields, and offer grounded alternatives. Ask "
+                "whether to continue and wait for the user before preparing another plan. "
+                "If the user chooses to keep or return to an earlier plan, use normal review. "
+                "For another study, save a fresh plan without a predecessor from the original study. "
                 "Use the scoped concept to resolve references such as 'this'. "
                 "Scoped feedback such as 'don't choose this' or 'do not select this' "
                 "explicitly requests removing the reviewed field or concept, even "
                 "when checked. Save a replacement without it, preserve the other "
                 "selections, and request review without asking whether to keep it. "
-                "Honor checkbox exclusions. Checked fields describe the current "
-                "draft and do not override changes requested in the feedback."
+                "Use selected_column_keys and excluded_column_keys as the "
+                "authoritative checkbox selections, including an empty selection. "
+                "Preserve exclusions and apply explicit changes requested in the feedback."
             ),
             artifacts=(reference,),
             conversation_review_decision={
@@ -927,7 +1043,7 @@ class RequestDatasetPlanReviewTool:
         )
 
 
-def _dataset_review_columns(plan: DatasetPlan) -> list[dict[str, Any]]:
+def _dataset_review_columns(plan: DatasetPlan, provenance: dict[str, Any]) -> list[dict[str, Any]]:
     columns: list[dict[str, Any]] = [
         {
             **field.model_dump(mode="json"),
@@ -955,6 +1071,19 @@ def _dataset_review_columns(plan: DatasetPlan) -> list[dict[str, Any]]:
                     ).strip(),
                 }
             )
+    if provenance.get("extraction_code_id"):
+        # The prepared dataset records a position for each physical output,
+        # including release, aliases, and derived weights/strata.
+        fields = {c.get("output_column") or c["column"]: c for c in reversed(columns)}
+        sources = provenance["output_column_sources"]
+        projection = []
+        for name, origin in sorted(sources.items(), key=lambda item: item[1]["position"]):
+            if "derivation" in origin:
+                projection.append({"column": name, "role": "derived", "description": origin["derivation"]})
+            else:
+                field = fields[name]
+                projection.append({**field, "source_column": field["column"], "column": name})
+        return projection
     return columns
 
 
@@ -984,6 +1113,7 @@ def _bounded_quality_summary(
 class RequestDatasetReviewTool:
     spec = ToolSpec(
         name="dbrag-request_dataset_review",
+        evidence_capabilities=("review",),
         description=(
             "Request human review of an exact pending dataset and its matching "
             "deterministic quality report, with source profiles labeled as "
@@ -1003,16 +1133,21 @@ class RequestDatasetReviewTool:
     ) -> ToolResult:
         from epi_agent.db_rag.tools import _require_artifact
 
-        dataset_ref = ArtifactRef(
-            id=arguments["dataset_id"],
-            kind="subset",
-            version=int(arguments["dataset_version"]),
-        )
-        dataset = _require_artifact(
-            context,
-            artifact_id=dataset_ref.id,
-            version=dataset_ref.version,
-        )
+        dataset_id, version = arguments["dataset_id"], arguments["dataset_version"]
+        try:
+            dataset, execution = context.artifact_store.dataset_for_review(dataset_id, version)
+            if execution is not None:
+                plan_lineage = dataset.provenance
+                plan_artifact = context.artifact_store.require_nhanes_reference(ArtifactRef(
+                    id=plan_lineage["plan_id"], kind="dataset_plan", version=plan_lineage["plan_version"],
+                ))
+        except (KeyError, TypeError, ValueError) as error:
+            # Preserve the usual missing/stale diagnoses for the original requested reference.
+            _require_artifact(context, artifact_id=dataset_id, version=version)
+            raise ToolExecutionError(
+                "DATASET_LINEAGE_INVALID", "The requested dataset does not match its stored identity or lineage.",
+                recoverable=True,
+            ) from error
         if dataset.kind not in {
             "analysis_dataset",
             "dataset",
@@ -1024,11 +1159,7 @@ class RequestDatasetReviewTool:
                 f"Artifact {dataset.id} is not a reviewable dataset.",
                 recoverable=True,
             )
-        dataset_ref = ArtifactRef(
-            id=dataset.id,
-            kind=dataset.kind,
-            version=dataset.version,
-        )
+        dataset_ref = ArtifactRef(id=dataset_id, kind=dataset.kind, version=version)
         if dataset.status != "pending_review":
             raise ToolExecutionError(
                 "DATASET_NOT_REVIEWABLE",
@@ -1077,6 +1208,8 @@ class RequestDatasetReviewTool:
         if (
             quality_content.get("plan_id") != plan_id
             or quality_content.get("plan_version") != plan_version
+            or quality_content.get("extraction_code_id") != provenance.get("extraction_code_id")
+            or quality_content.get("extraction_code_version") != provenance.get("extraction_code_version")
             or quality_content.get("sql_id") != provenance.get("sql_id")
             or quality_content.get("sql_version") != provenance.get("sql_version")
         ):
@@ -1085,12 +1218,8 @@ class RequestDatasetReviewTool:
                 "The quality report does not match the dataset plan lineage.",
                 recoverable=True,
             )
-        plan_artifact = _require_artifact(
-            context,
-            artifact_id=plan_id,
-            version=plan_version,
-            kind="dataset_plan",
-        )
+        if execution is None:
+            plan_artifact = _require_artifact(context, artifact_id=plan_id, version=plan_version, kind="dataset_plan")
         if plan_artifact.status != "approved":
             raise ToolExecutionError(
                 "PLAN_VERSION_NOT_APPROVED",
@@ -1122,16 +1251,14 @@ class RequestDatasetReviewTool:
                     "rows": quality_content.get("row_count"),
                     "columns": quality_content.get("column_count"),
                 },
-                "columns": _dataset_review_columns(plan),
+                "columns": _dataset_review_columns(plan, provenance),
                 "filters": _review_filters(plan),
                 "quality": _bounded_quality_summary(quality_content),
                 "warnings": list(quality_content.get("warnings") or []),
                 "provenance": {
                     "plan": {"id": plan_id, "version": plan_version},
-                    "sql": {
-                        "id": provenance.get("sql_id"),
-                        "version": provenance.get("sql_version"),
-                    },
+                    **({"extraction_code": {"id": provenance["extraction_code_id"], "version": provenance["extraction_code_version"]}}
+                       if provenance.get("extraction_code_id") else {"sql": {"id": provenance.get("sql_id"), "version": provenance.get("sql_version")}}),
                     "quality_report": {
                         "id": quality.id,
                         "version": quality.version,
@@ -1202,8 +1329,7 @@ class RequestDatasetReviewTool:
                     "quality_report_version": quality.version,
                     "plan_id": plan_id,
                     "plan_version": plan_version,
-                    "sql_id": provenance.get("sql_id"),
-                    "sql_version": provenance.get("sql_version"),
+                    **{k: provenance[k] for k in ("sql_id", "sql_version", "extraction_code_id", "extraction_code_version") if k in provenance},
                 },
                 provenance={
                     "producer": "dbrag-request_dataset_review",
@@ -1226,16 +1352,22 @@ class RequestDatasetReviewTool:
             return ToolResult(
                 message=(
                     "Human requested another dataset attempt. "
-                    f'Feedback: "{feedback}" dataset_id={dataset.id} '
+                    f"approved_plan_id={plan_id} approved_plan_version={plan_version}. "
+                    f"dataset_id={dataset.id} "
                     f"version={dataset.version} status=pending_review "
                     f"feedback_event_id={feedback_ref.id} "
-                    f"feedback_event_version={feedback_ref.version}."
+                    f'feedback_event_version={feedback_ref.version}. Feedback: "{feedback}"'
                 ),
                 artifacts=(dataset_ref, quality_ref, feedback_ref),
                 conversation_review_decision={
                     "review_kind": "dataset",
                     "decision": "revise",
                     "text": feedback,
+                    "dataset_revision": {
+                        "feedback_id": feedback_ref.id, "feedback_version": feedback_ref.version,
+                        "dataset_id": dataset.id, "dataset_version": dataset.version,
+                        "plan_id": plan_id, "plan_version": plan_version,
+                    },
                 },
             )
         if action == "cancel":

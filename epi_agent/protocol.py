@@ -11,6 +11,7 @@ from utils.user_storage import ThreadStorageScope
 
 if TYPE_CHECKING:
     from epi_agent.studies import StudyBundle, StudyRegistry
+    from graph.conversation_schema import ReviewDecisionFields
 
 
 _TOOL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -71,6 +72,7 @@ class ToolSpec:
     args_model: type[BaseModel]
     read_only: bool = True
     interrupting: bool = False
+    evidence_capabilities: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if _TOOL_NAME_PATTERN.fullmatch(self.name) is None:
@@ -117,7 +119,7 @@ class ToolResult:
     terminal_control: ToolTerminalControl | None = None
     review_feedback_entry: dict[str, Any] | None = None
     clarification_exchange: dict[str, str] | None = None
-    conversation_review_decision: dict[str, str] | None = None
+    conversation_review_decision: ReviewDecisionFields | None = None
 
 
 _MAX_MODEL_TOOL_MESSAGE_CHARS = 12_000
@@ -319,6 +321,10 @@ class ArtifactStore(Protocol):
         make_active: bool = False,
     ) -> ArtifactRef: ...
 
+    def restore_nhanes_sql(
+        self, envelope: dict[str, Any], *, plan: Any, thread_id: str, sql: str,
+    ) -> Any: ...
+
     def save_replacement_dataset(
         self,
         artifact: dict[str, Any],
@@ -361,6 +367,12 @@ class ArtifactStore(Protocol):
         feedback_ref: ArtifactRef | None = None,
         provenance: dict[str, Any] | None = None,
     ) -> ArtifactRef: ...
+
+    def dataset_for_review(self, dataset_id: str, version: int, *, kind: str | None = None) -> tuple[Any, str | None]: ...
+
+    def require_nhanes_reference(self, ref: ArtifactRef) -> Any: ...
+
+    def nhanes_pending_ancestors(self, lineage: dict[str, Any]) -> tuple[ArtifactRef, ...]: ...
 
     def activate_dataset(
         self,

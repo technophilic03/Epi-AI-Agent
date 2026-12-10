@@ -25,7 +25,7 @@ from .manifest import (
     MarkdownStudyDesignManifest,
     StudyPackageManifest,
     load_installed_manifest,
-    resolve_package_path,
+    resolve_declared_paths,
 )
 from .registry import StudyRegistryFile, load_registry, package_root, write_registry
 
@@ -237,7 +237,7 @@ def _indexed_design_sources(index_path: Path) -> set[tuple[str, str]]:
 
 def _validate_markdown_study_design(
     root: Path,
-    index_path: Path,
+    index_path: Path | None,
     declaration: MarkdownStudyDesignManifest,
 ) -> tuple[PackageWarning, ...]:
     overview_path = root / declaration.overview
@@ -283,41 +283,35 @@ def _validate_markdown_study_design(
         )
         packaged_sources.add((relative_path, sha256(payload).hexdigest()))
 
-    indexed_sources = _indexed_design_sources(index_path)
-    if packaged_sources != indexed_sources:
-        raise ValueError(
-            "Packaged Markdown and indexed study-design path/hash sets differ: "
-            f"missing from index={sorted(packaged_sources - indexed_sources)}; "
-            f"missing from package={sorted(indexed_sources - packaged_sources)}."
-        )
+    if index_path is not None:
+        indexed_sources = _indexed_design_sources(index_path)
+        if packaged_sources != indexed_sources:
+            raise ValueError(
+                "Packaged Markdown and indexed study-design path/hash sets differ: "
+                f"missing from index={sorted(packaged_sources - indexed_sources)}; "
+                f"missing from package={sorted(indexed_sources - packaged_sources)}."
+            )
     return tuple(warnings)
 
 
 def validate_staged_package(
     package_root: Path,
     manifest: StudyPackageManifest,
+    *,
+    data_enabled: bool = True,
 ) -> tuple[PackageWarning, ...]:
-    declared = manifest.declared_paths()
-    resolved: dict[str, Path] = {}
-    for field, (relative, kind) in declared.items():
-        path = resolve_package_path(package_root, relative, field)
-        if not path.exists() or path.is_symlink():
-            raise ValueError(f"{field} is missing from study package")
-        if kind == "file" and not path.is_file():
-            raise ValueError(f"{field} must be a file")
-        if kind == "directory" and not path.is_dir():
-            raise ValueError(f"{field} must be a directory")
-        resolved[field] = path
+    resolved = resolve_declared_paths(package_root, manifest, data_enabled=data_enabled)
 
-    _validate_duckdb(resolved["database.duckdb"])
-    catalog = _validate_catalog(resolved["database.catalog"])
-    relationship_spec = parse_catalog_relationships(catalog)
-    inventory = build_relationship_inventory(
-        resolved["database.duckdb"],
-        relationship_spec=relationship_spec,
-    )
-    inventory.validate_declared_relationships()
-    _validate_index(resolved["database.index"])
+    if data_enabled:
+        _validate_duckdb(resolved["database.duckdb"])
+        catalog = _validate_catalog(resolved["database.catalog"])
+        relationship_spec = parse_catalog_relationships(catalog)
+        inventory = build_relationship_inventory(
+            resolved["database.duckdb"],
+            relationship_spec=relationship_spec,
+        )
+        inventory.validate_declared_relationships()
+        _validate_index(resolved["database.index"])
     if manifest.knowledge is not None:
         _validate_knowledge(resolved["knowledge.root"])
     if manifest.study_design is not None:
@@ -329,7 +323,7 @@ def validate_staged_package(
         else:
             return _validate_markdown_study_design(
                 resolved["study_design.root"],
-                resolved["database.index"],
+                resolved.get("database.index"),
                 manifest.study_design,
             )
     return ()
@@ -400,10 +394,14 @@ def _write_installed_record(staged: StagedStudy) -> None:
     )
 
 
-def load_installed_study(package_root_path: Path) -> InstalledStudy:
+def load_installed_study(
+    package_root_path: Path, *, data_enabled: bool = True
+) -> InstalledStudy:
     package_root_path = Path(package_root_path)
-    manifest = load_installed_manifest(package_root_path)
-    package_warnings = validate_staged_package(package_root_path, manifest)
+    manifest = load_installed_manifest(package_root_path, data_enabled=data_enabled)
+    package_warnings = validate_staged_package(
+        package_root_path, manifest, data_enabled=data_enabled
+    )
     try:
         record = json.loads(_installed_record_path(package_root_path).read_text(encoding="utf-8"))
         archive_sha256 = str(record["archive_sha256"])

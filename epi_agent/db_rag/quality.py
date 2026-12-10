@@ -21,6 +21,8 @@ class DatasetQualityReport(BaseModel):
     dataset_version: int
     plan_id: str
     plan_version: int
+    extraction_code_id: str | None = None
+    extraction_code_version: int | None = None
     sql_id: str | None = None
     sql_version: int | None = None
     row_count: int
@@ -65,6 +67,8 @@ def _concept_key(concept: Any, index: int) -> str:
 
 def _planned_columns(plan: DatasetPlan) -> set[str]:
     return {
+        *(["CYCLE"] if plan.cycle_mappings else []),
+        *(d.output_column for d in plan.pool_derivations),
         *(
             _plan_field_output_name(field)
             for field in plan.required_fields
@@ -91,6 +95,8 @@ def _declared_grain_columns(
         if "grain" in field.roles
         or field.purpose.strip().casefold() in {"grain", "timing"}
     ]
+    if plan.cycle_mappings:
+        declared.insert(0, "CYCLE")
     if declared:
         return list(dict.fromkeys(column for column in declared if column))
     return [
@@ -351,6 +357,8 @@ def inspect_dataset(
         )
     inherited_warnings = [
         *_persisted_post_sql_warnings(provenance),
+        *(QualityWarning(code="NHANES_POOLING_DESIGN", severity="medium", message=text)
+          for text in provenance.get("nhanes_mcp", {}).get("warnings", [])),
         *optional_warnings,
     ]
     report = DatasetQualityReport(
@@ -358,6 +366,8 @@ def inspect_dataset(
         dataset_version=dataset.version,
         plan_id=plan_artifact.id,
         plan_version=plan_artifact.version,
+        extraction_code_id=provenance.get("extraction_code_id"),
+        extraction_code_version=provenance.get("extraction_code_version"),
         sql_id=(
             str(provenance.get("sql_id"))
             if str(provenance.get("sql_id") or "").strip()
@@ -390,12 +400,16 @@ def inspect_dataset(
     )
     return artifact_store.save_artifact(
         kind="dataset_quality_report",
-        content=report.model_dump(mode="json"),
+        content=report.model_dump(mode="json", exclude=(
+            {"sql_id", "sql_version"} if report.extraction_code_id else {"extraction_code_id", "extraction_code_version"}
+        )),
         provenance={
             "producer": "dbrag-inspect_dataset",
             "study_id": plan.study_id,
             "dataset": {"id": dataset.id, "version": dataset.version},
             "plan": {"id": plan_artifact.id, "version": plan_artifact.version},
+            **({"extraction_code": {"id": report.extraction_code_id, "version": report.extraction_code_version}}
+               if report.extraction_code_id else {}),
             **(
                 {
                     "sql": {

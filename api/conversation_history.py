@@ -370,7 +370,7 @@ class ConversationHistoryStore:
 
 
 class ConversationTitleGenerator:
-    def __init__(self, model: object) -> None:
+    def __init__(self, model: object | None) -> None:
         self._model = model
 
     @classmethod
@@ -390,6 +390,8 @@ class ConversationTitleGenerator:
         )
 
     def generate(self, first_message: str) -> str:
+        if self._model is None:
+            return ConversationHistoryStore.fallback_title(first_message)
         response = self._model.invoke(
             [
                 SystemMessage(

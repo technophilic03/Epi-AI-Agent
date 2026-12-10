@@ -106,7 +106,7 @@ export default function MessageAttachment({
           const nextProvenance = await getDatasetProvenance(attachment.id);
           if (!cancelled) setDatasetProvenance(nextProvenance);
         } catch {
-          // SQL provenance is optional for dataset attachments.
+          // Preparation provenance is optional for dataset attachments.
         }
         return;
       }
@@ -126,7 +126,7 @@ export default function MessageAttachment({
           const nextProvenance = await getDatasetProvenance(nextResult.dataset.id);
           if (!cancelled) setAnalysisDatasetProvenance(nextProvenance);
         } catch {
-          // SQL provenance is optional for completed analysis output.
+          // Preparation provenance is optional for completed analysis output.
         }
       } catch {
         if (!cancelled) {
@@ -238,6 +238,22 @@ export default function MessageAttachment({
     setCopiedCode(code);
   }
 
+  function renderPreparationCode(provenance: DatasetProvenance) {
+    const { code, language } = provenance;
+    return (
+      <CodeBlock
+        actions={
+          <button type="button" onClick={() => void copyCode(code)}>
+            {copiedCode === code ? "Copied" : "Copy code"}
+          </button>
+        }
+        code={code}
+        label="Code used"
+        language={language}
+      />
+    );
+  }
+
   const analysisLineage = analysisResult ? (
     <section className="analysis-output-lineage" aria-label="Analysis provenance">
       <p><strong>Method:</strong> {analysisResult.method}</p>
@@ -284,22 +300,11 @@ export default function MessageAttachment({
       ) : null}
       {analysisResult.dataset_source === "prior_artifact" && analysisResult.dataset ? (
         <details open>
-          <summary>Dataset and SQL</summary>
+          <summary>Dataset and preparation code</summary>
           <p>
             Dataset used: {analysisResult.dataset.id} ({analysisResult.dataset.kind} v{analysisResult.dataset.version})
           </p>
-          {analysisDatasetProvenance ? (
-            <CodeBlock
-              actions={
-                <button type="button" onClick={() => void copyCode(analysisDatasetProvenance.sql)}>
-                  {copiedCode === analysisDatasetProvenance.sql ? "Copied" : "Copy SQL"}
-                </button>
-              }
-              code={analysisDatasetProvenance.sql}
-              label="SQL used"
-              language="sql"
-            />
-          ) : null}
+          {analysisDatasetProvenance ? renderPreparationCode(analysisDatasetProvenance) : null}
         </details>
       ) : null}
     </section>
@@ -375,17 +380,7 @@ export default function MessageAttachment({
           ) : null}
           {datasetProvenance ? (
             <section className="dataset-sql">
-              <h4>SQL used</h4>
-          <CodeBlock
-            actions={
-              <button type="button" onClick={() => void copyCode(datasetProvenance.sql)}>
-                {copiedCode === datasetProvenance.sql ? "Copied" : "Copy SQL"}
-              </button>
-            }
-            code={datasetProvenance.sql}
-            label="Validated SQL"
-            language="sql"
-          />
+              {renderPreparationCode(datasetProvenance)}
             </section>
           ) : null}
         </details>
